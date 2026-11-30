@@ -13297,6 +13297,65 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     ok('70.13e сервер: подписанная задача не переназначается (SIGNED_WORKER_LOST)',
       /function failSignedBound/.test(srvSrc70) && /SIGNED_WORKER_LOST/.test(srvSrc70),
       'failSignedBound');
+
+    /* ---------- 70.14 неизвестный workerAddress — 400, а не 500 ----------
+     * Дефект 30.11.2026 (прод 2.29.30). Клиент подписал `/inference` под
+     * адрес `0xdeadbeef…`, которого нет в реестре `nodes`, и получил
+     * `500 Internal server error` с `details: Unknown worker node — register
+     * it via POST /node first`. Причина: `recordWork` бросал `UNKNOWN_WORKER`
+     * ПОСЛЕ всей работы, а у `/inference` не было перехвата — ошибка
+     * доходила до error-middleware и становилась 500.
+     *
+     * Неверный адрес — ошибка КЛИЕНТА: 400 с кодом `UNKNOWN_WORKER` и
+     * `charged:false` (денег не тронуто). Тест воспроизводит ОБА пути —
+     * анонимный и подписанный — и контроль: зарегистрированный адрес
+     * гейт не отшибает (иначе «400 всегда» тоже был бы зелёным). */
+    const UNREG70 = runAddress('uw70');
+    const anon70 = await api('/inference', 'POST', {
+      prompt: 'неизвестный воркер, анонимный запрос', workerAddress: UNREG70,
+    });
+    ok('70.14a незарегистрированный workerAddress → 400, а не 500',
+      anon70.status === 400, { status: anon70.status, error: anon70.body?.error });
+    ok('70.14b код ошибки — UNKNOWN_WORKER, charged:false',
+      anon70.body?.code === 'UNKNOWN_WORKER' && anon70.body?.charged === false,
+      { code: anon70.body?.code, charged: anon70.body?.charged });
+
+    /* Подписанный путь — ровно та форма, что дала 500 на проде: адрес
+     * назван, кошелёк известен, подпись валидна. Отказ обязан прийти до
+     * подписи и до оплаты, но код — тот же. */
+    const kp70 = await crypto.webcrypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+    const spki70 = Buffer.from(await crypto.webcrypto.subtle.exportKey('spki', kp70.publicKey));
+    const wallet70 = await api('/wallet', 'POST', {
+      publicKeyPem: crypto.createPublicKey({ key: spki70, format: 'der', type: 'spki' })
+        .export({ type: 'spki', format: 'pem' }),
+    });
+    const client70 = wallet70.body?.address;
+    const signed70 = await cs.sign({
+      clientAddress: client70, prompt: 'подписанный запрос к чужому воркеру',
+      tier: 'base', workerAddress: UNREG70, privateKey: kp70.privateKey,
+    });
+    const sig70 = await api('/inference', 'POST', {
+      prompt: 'подписанный запрос к чужому воркеру',
+      clientAddress: client70, workerAddress: UNREG70, tier: 'base',
+      client_signature: signed70.signature, nonce: signed70.nonce, timestamp: signed70.timestamp,
+    });
+    ok('70.14c подписанный запрос к чужому воркеру → 400 UNKNOWN_WORKER',
+      sig70.status === 400 && sig70.body?.code === 'UNKNOWN_WORKER'
+        && sig70.body?.charged === false,
+      { status: sig70.status, code: sig70.body?.code, charged: sig70.body?.charged });
+
+    /* Контроль: зарегистрированный адрес гейт пропускает. Ошибка берётся
+     * ДРУГАЯ и заведомо до выдачи задачи (`maxTokens` проверяется позже),
+     * поэтому проверка мгновенна и не ждёт воркера. */
+    const REG70 = runAddress('reg70');
+    await api('/node', 'POST', { address: REG70, stake: 30000, reputation: 0.8 });
+    const ctrl70 = await api('/inference', 'POST', {
+      prompt: 'контроль: зарегистрированный воркер', workerAddress: REG70, maxTokens: 0,
+    });
+    ok('70.14d зарегистрированный адрес не отшибается как неизвестный',
+      ctrl70.status === 400 && ctrl70.body?.code !== 'UNKNOWN_WORKER',
+      { status: ctrl70.status, code: ctrl70.body?.code, error: ctrl70.body?.error });
+
   }
 
   console.log('\n' + '─'.repeat(50));

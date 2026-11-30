@@ -10539,6 +10539,28 @@ async function runInference(req, res) {
     const node = get('SELECT routingWeight, isTeeAttested FROM nodes WHERE address = ?', [workerAddress]);
     routing.routingWeight = node?.routingWeight ?? null;
     routing.teeAttested = Boolean(node?.isTeeAttested);
+    /* Неизвестный адрес — отказ КЛИЕНТА, а не поломка сервера (дефект
+     * 30.11.2026). Клиент назвал `workerAddress`, которого нет в реестре
+     * `nodes`: задача ушла бы такому адресу, никто бы её не забрал, а
+     * `recordWork` в конце бросил бы `UNKNOWN_WORKER` — и запрос стал бы
+     * 500 «Internal server error» ПОСЛЕ всей работы, то есть после лишнего
+     * ожидания и вместо понятного ответа.
+     *
+     * Проверка стоит здесь, ДО выбора клиента, резерва и отправки задачи:
+     * отказ на границе входа дешевле отказа после инференса. Сравнение по
+     * `address = ?` — тем же запросом, что делает `recordWork`, поэтому
+     * пройти проверку и упасть позже нельзя.
+     *
+     * `charged:false` — денег не тронуто, ничего не зарезервировано: до
+     * этой строки ни одной записи не было. */
+    if (!node) {
+      return res.status(400).json({
+        error: 'Unknown worker node — register it via POST /node first',
+        code: 'UNKNOWN_WORKER',
+        workerAddress,
+        charged: false,
+      });
+    }
   }
 
   // 2) Клиент: явный кошелёк или свежий демо-кошелёк под этот вызов.
@@ -12131,6 +12153,19 @@ app.use((err, req, res, _next) => {
     return res.status(400).json({
       error: 'CLIENT_REQUIRED',
       code: 'CLIENT_REQUIRED',
+      charged: false,
+    });
+  }
+  /* Неизвестный воркер, дошедший до этой точки, — по-прежнему ошибка
+   * КЛИЕНТА (дефект 30.11.2026: POST /inference с чужим `workerAddress`
+   * отвечал 500 «Internal server error»). Этот код бросается в
+   * `recordWork`; у /inference теперь есть ранний отказ, но у других
+   * путей начисления его нет. Ветка — предохранитель, а не основной путь:
+   * без неё любая такая ветка снова даёт 500 на верный по форме запрос. */
+  if (err && err.code === 'UNKNOWN_WORKER') {
+    return res.status(400).json({
+      error: err.message,
+      code: 'UNKNOWN_WORKER',
       charged: false,
     });
   }
