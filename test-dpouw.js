@@ -12953,6 +12953,111 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     fs.rmSync(path.dirname(nsPath), { recursive: true, force: true });
   }
 
+  /* ===== 69. Список моделей перерисовывается на переходе воркеров =====
+   *
+   * История дефекта (прод 2.29.28, 30.11.2026). Воркер подключён
+   * (/health → active_workers:1, /worker/status → installedModels: [...]),
+   * но в селекте модели висело «нет доступных моделей» до перезагрузки
+   * вкладки. Причина: loadModels() вызывался только на старте, а баннерный
+   * 5-секундный опрос список моделей не перерисовывал. Селект оставался в
+   * состоянии, собранном при workers:0.
+   *
+   * Правило, которое закрепляет тест: перерисовка ТОЛЬКО на переходе класса
+   * «0 ↔ N», не на каждом тике (иначе /models и /worker/status дёргаются 12
+   * раз в минуту на вкладку и съедают лимит). Гоняем НАСТОЯЩУЮ функцию
+   * workerClassChanged из app.js, а не её копию: греп на имя функции прошёл
+   * бы и при полностью сломанной логике. */
+  console.log('\n69. Список моделей перерисовывается на переходе 0↔N');
+  {
+    const appRes = await api('/app/app.js');
+    const appSrc = typeof appRes.body === 'string' ? appRes.body : '';
+
+    /* Вырезаем workerClassChanged по счёту скобок — границы не зависят от
+     * отступа и переформатирования. */
+    const wcStart = appSrc.indexOf('function workerClassChanged');
+    let code = null;
+    if (wcStart >= 0) {
+      let depth = 0;
+      const open = appSrc.indexOf('{', wcStart);
+      for (let j = open; j < appSrc.length; j++) {
+        if (appSrc[j] === '{') depth++;
+        else if (appSrc[j] === '}') {
+          depth--;
+          if (depth === 0) { code = appSrc.slice(wcStart, j + 1); break; }
+        }
+      }
+    }
+    if (!code) {
+      ok('69.1 workerClassChanged извлечён из app.js', false, 'не найден');
+      skip('69.2 переход 0→N перерисовывает', 'workerClassChanged не найден');
+      skip('69.3 переход N→0 перерисовывает', 'workerClassChanged не найден');
+      skip('69.4 тик без смены класса не перерисовывает', 'workerClassChanged не найден');
+    } else {
+      ok('69.1 workerClassChanged извлечён из app.js', true, code.length + ' байт');
+      const vm = require('vm');
+      const ctx = vm.createContext({});
+      vm.runInContext(code + '\n;globalThis.__wcc = workerClassChanged;', ctx);
+      const wcc = ctx.__wcc;
+
+      /* Первое наблюдение (null) — стартовый loadModels() уже прошёл: не
+       * считаем его сменой, иначе лишний запрос сразу после старта. */
+      ok('69.2 первое наблюдение (null) не считается переходом',
+        wcc(null, 0) === false && wcc(null, 3) === false, 'prev=null → false');
+      /* Появление воркера: 0 → N — перерисовать (главный случай дефекта). */
+      ok('69.3 переход 0→N перерисовывает (воркер подключился после старта)',
+        wcc(0, 1) === true && wcc(0, 4) === true, '0→N → true');
+      /* Отключение: N → 0 — тоже перерисовать, иначе протухший набор. */
+      ok('69.3 переход N→0 перерисовывает (воркер отключился)',
+        wcc(2, 0) === true && wcc(1, 0) === true, 'N→0 → true');
+      /* Тик без смены класса — НЕ перерисовывать (иначе лимит). */
+      ok('69.4 тик без смены класса не перерисовывает (лимит цел)',
+        wcc(3, 3) === false && wcc(0, 0) === false && wcc(5, 2) === false,
+        'N→N → false');
+    }
+
+    /* refreshWorkerBanner обязан звать перерисовку через переход, а не
+     * безусловно. Проверяем вызов внутри тела функции, а не в файле вообще:
+     * scheduleModelsRefresh() может существовать и не вызываться. */
+    const rbStart = appSrc.indexOf('async function refreshWorkerBanner');
+    let rbBody = '';
+    if (rbStart >= 0) {
+      let depth = 0;
+      const open = appSrc.indexOf('{', rbStart);
+      for (let j = open; j < appSrc.length; j++) {
+        if (appSrc[j] === '{') depth++;
+        else if (appSrc[j] === '}') {
+          depth--;
+          if (depth === 0) { rbBody = appSrc.slice(rbStart, j + 1); break; }
+        }
+      }
+    }
+    ok('69.5 refreshWorkerBanner вызывает перерисовку на переходе',
+      /workerClassChanged\(lastWorkerCount,\s*active\)/.test(rbBody)
+      && /scheduleModelsRefresh\(\)/.test(rbBody),
+      rbBody ? 'переход → scheduleModelsRefresh' : 'тело не найдено');
+    /* Защита от наложения: guard-флаг не даёт двум loadModels() идти
+     * параллельно (таймер + visibilitychange + привязка ПК). */
+    ok('69.6 scheduleModelsRefresh защищён от наложения',
+      /if\s*\(modelsRefreshPending\)\s*return/.test(appSrc)
+      && /modelsRefreshPending\s*=\s*true/.test(appSrc),
+      /modelsRefreshPending/.test(appSrc) ? 'guard есть' : 'guard нет');
+    /* Обновлённая переменная хранится рядом с lastHealth и обновляется
+     * каждым успешным /health — иначе сравнение с протухшим значением
+     * ложно срабатывало бы на каждом тике. */
+    ok('69.7 lastWorkerCount объявлен и обновляется после проверки',
+      /let\s+lastWorkerCount\s*=\s*null/.test(appSrc)
+      && /lastWorkerCount\s*=\s*active/.test(rbBody),
+      'модульная переменная + присваивание в теле');
+
+    /* 69.8 Кэш поднят ДО v45: иначе телефон продолжит крутить старый app.js,
+     * и правка не доедет до клиента. */
+    const swRes69 = await api('/app/sw.js');
+    const swSrc69 = typeof swRes69.body === 'string' ? swRes69.body : '';
+    const cacheV69 = (swSrc69.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1];
+    ok('69.8 кэш не ниже v45 (перерисовка моделей дойдёт до клиента)',
+      Number(cacheV69) >= 45, cacheV69);
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {
