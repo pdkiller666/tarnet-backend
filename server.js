@@ -375,13 +375,47 @@ function checkClientSignature(body, { workerAddress, tokens, tier }) {
   };
 }
 
+/* Окно, в котором подписанный запрос ещё принимается (2.29.30).
+ *
+ * ПОЧЕМУ 5 МИНУТ В ОБЕ СТОРОНЫ, А НЕ ТОЛЬКО «НЕ СТАРШЕ». Часы клиента и
+ * сервера расходятся, и односторонняя проверка «ts >= now - 5min» на
+ * машине, чьи часы убежали вперёд, отбивала бы все запросы подряд без
+ * внятной причины. Симметричное окно одинаково наказывает и устаревший, и
+ * «пришедший из будущего» запрос, а запас в 5 минут покрывает реальный
+ * дрейф часов без ручной синхронизации. */
+const INFERENCE_SIGNATURE_WINDOW_MS = 5 * 60 * 1000;
+
+/* Строгая нормализация промпта (2.29.30). Хеш обязан считаться над ОДНИМ
+ * И ТЕМ ЖЕ байтовым представлением на клиенте и на сервере.
+ *
+ * ЧТО ИМЕННО НОРМАЛИЗУЕТСЯ И ПОЧЕМУ ТОЛЬКО ЭТО. Только перевод строки:
+ * браузер из textarea отдаёт `\r\n` (Windows) или `\r` (старый Mac), а
+ * сервер видит уже `\n` или наоборот — в зависимости от того, кто где
+ * нормализовал. Приведение `\r\n` и `\r` к `\n` — единственная замена,
+ * которая обязана совпасть, потому что её делает и HTTP-слой, и браузер,
+ * и каждый по-своему.
+ *
+ * ЧЕГО НЕ ДЕЛАЕТСЯ: НИКАКОГО `trim()`. Обрезка пробелов меняет длину
+ * текста, и если клиент хеширует до неё, а сервер после (или наоборот),
+ * подпись расходится на любом промпте с ведущим/хвостовым пробелом —
+ * то есть на каждом вставленном из буфера. Хеш считается над текстом,
+ * который реально уходит в модель; `trim` допустим только ДО формирования
+ * `body.prompt`, но не между подписью и проверкой. */
+function normalizePromptForHash(prompt) {
+  return String(prompt ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
 /* Для /inference число токенов заранее неизвестно — его даёт модель.
  * Поэтому канонический payload другой, и это задокументировано, а не
  * подразумевается: подписывается хеш промпта, а не сам текст.
- *   clientAddress:workerAddress:tier:sha256(prompt)
+ *   clientAddress:workerAddress:tier:sha256(prompt):nonce:timestamp
  * Значение tokens подставить невозможно, иначе подпись проверялась бы
- * после оплаты, то есть уже бесполезно. */
-function checkInferenceSignature(body, { workerAddress, tier }) {
+ * после оплаты, то есть уже бесполезно.
+ *
+ * nonce и timestamp входят в строку, а не лежат рядом с подписью: иначе
+ * перехваченный запрос переигрывался бы правкой этих двух полей в теле,
+ * не трогая саму подпись. */
+function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = true }) {
   const sig = body?.client_signature ?? body?.clientSignature;
   if (!sig) return { ok: true, present: false };
 
@@ -394,16 +428,73 @@ function checkInferenceSignature(body, { workerAddress, tier }) {
     return { ok: false, present: true, reason: 'unknown clientAddress — no public key on file' };
   }
 
-  const promptHash = crypto.createHash('sha256').update(String(body.prompt ?? '')).digest('hex');
-  const payload = [clientAddress, workerAddress || '', String(tier), promptHash].join(':');
+  /* Без nonce и timestamp подпись не проверяется вовсе: старый клиент,
+   * приславший четырёхчастную строку, получил бы «signature does not match»
+   * вместо понятного «обновите приложение». Отказ с кодом честнее. */
+  const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
+  const tsRaw = body.timestamp != null ? Number(body.timestamp) : NaN;
+  if (!nonce || !Number.isFinite(tsRaw)) {
+    return {
+      ok: false, present: true, reason: 'client_signature requires nonce and timestamp',
+      code: 'SIGNATURE_FIELDS_MISSING',
+    };
+  }
+
+  /* Окно проверяется ДО подписи: просроченный запрос незачем проверять
+   * криптографией, а главное — незачем гасить его nonce. Иначе протухший
+   * запрос успевал бы «сжечь» nonce, которым клиент ещё хотел пользоваться. */
+  const skew = Math.abs(Date.now() - tsRaw);
+  if (skew > INFERENCE_SIGNATURE_WINDOW_MS) {
+    return {
+      ok: false, present: true, reason: 'signed request is outside the 5 minute window',
+      code: 'SIGNATURE_EXPIRED', skewMs: skew,
+    };
+  }
+
+  const promptHash = crypto.createHash('sha256')
+    .update(normalizePromptForHash(body.prompt), 'utf8').digest('hex');
+  const payload = [clientAddress, workerAddress || '', String(tier), promptHash, nonce, String(tsRaw)].join(':');
   const valid = verifyPayload(payload, String(sig), w.publicKeyPem);
+  if (!valid) {
+    return {
+      ok: false, present: true, valid: false, payload,
+      reason: 'signature does not match the canonical payload',
+      code: 'SIGNATURE_MISMATCH',
+    };
+  }
+
+  /* Гасим nonce ТОЛЬКО после того, как подпись сошлась: иначе подделанный
+   * запрос с чужим nonce мог бы «сжечь» его и сорвать настоящий вызов
+   * (дешёвый отказ в обслуживании). Атомарность даёт PRIMARY KEY. */
+  if (consumeNonce) {
+    try {
+      run('INSERT INTO inference_nonces (nonce, usedAt) VALUES (?, ?)', [nonce, Date.now()]);
+    } catch (_e) {
+      return {
+        ok: false, present: true, valid: true, payload,
+        reason: 'nonce already used — запрос повторён', code: 'NONCE_REUSED',
+      };
+    }
+    sweepInferenceNonces();
+  }
+
   return {
-    ok: valid,
-    present: true,
-    valid,
-    payload,
-    reason: valid ? 'signature verified' : 'signature does not match the canonical payload',
+    ok: true, present: true, valid: true, payload, nonce, timestamp: tsRaw,
+    reason: 'signature verified',
   };
+}
+
+/* Чистка старых nonce. Без неё таблица растёт вечно: каждый вызов
+ * добавляет строку, а нужна она только 5 минут. Вызывается лениво из
+ * проверки подписи (раз в N вызовов), а не таймером: лишний интервал
+ * ради одной таблицы — лишняя точка отказа при старте. */
+let _nonceSweepAt = 0;
+function sweepInferenceNonces(now = Date.now()) {
+  if (now - _nonceSweepAt < 60 * 1000) return;
+  _nonceSweepAt = now;
+  try {
+    run('DELETE FROM inference_nonces WHERE usedAt < ?', [now - INFERENCE_SIGNATURE_WINDOW_MS]);
+  } catch (_e) { /* чистка не критична для работы */ }
 }
 
 /* Ключ шлюза, которым подписываются чеки. Детерминированно выводится из
@@ -782,6 +873,22 @@ ensureColumn('worker_tasks', 'promptHashVerified', 'promptHashVerified INTEGER')
  * туда `http` значило бы утверждать, как шла доставка, которую никто не
  * записывал. */
 ensureColumn('worker_tasks', 'dispatchedVia', 'dispatchedVia TEXT');
+/* Задача подписана клиентом ПОД конкретного воркера (2.29.30).
+ *
+ * Зачем отдельный флаг, если есть `intendedWorker`. Он говорит «кому
+ * предназначена», а этот — «можно ли переназначить». Разница видна ровно
+ * в одном сценарии и стоит денег: клиент подписал строку
+ * `addr:worker:tier:hash:nonce:ts`, и подпись верна только для ЭТОГО
+ * адреса. Если воркер отвалился и задача молча уехала другому, сервер
+ * сверит подпись с новым адресом и получит 400 — но уже после того, как
+ * человек прождал таймаут. Хуже того, до этой правки `onWorkerLost`
+ * обнулял `intendedWorker`, и подпись заведомо не совпадала бы.
+ *
+ * Поэтому такие задачи НЕ возвращаются в общий пул: они падают сразу и с
+ * причиной `SIGNED_WORKER_LOST`, а клиент подписывает заново под живого
+ * воркера. Молчаливая подмена адресата запрещена — это и есть пункт
+ * «честно показать ошибку, а не подсунуть воркеру Б». */
+ensureColumn('worker_tasks', 'signedBound', 'signedBound INTEGER DEFAULT 0');
 
 /* ===== P1.1b: вызовы инструментов от модели =====
  *
@@ -922,6 +1029,23 @@ CREATE TABLE IF NOT EXISTS device_link_nonces (
   usedAt        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_device_link_nonces_usedAt ON device_link_nonces (usedAt);
+
+/* Одноразовые nonce для подписи /inference (2.29.30, защита от replay).
+ *
+ * ПОЧЕМУ ОТДЕЛЬНАЯ ТАБЛИЦА, А НЕ КОЛОНКА. nonce живёт минуты и к самому
+ * вызову не относится: держать его в inferenceLogs значило бы писать строку
+ * ради поля, которое к моменту чтения уже просрочено.
+ *
+ * ПОЧЕМУ PRIMARY KEY, А НЕ ПРОВЕРКА «есть ли строка». Проверка «сначала
+ * SELECT, потом INSERT» оставляет окно между двумя параллельными запросами:
+ * оба видят пусто и оба проходят. PRIMARY KEY делает погашение атомарным —
+ * второй INSERT падает на constraint, и это единственный способ не пропустить
+ * повтор, когда один и тот же подписанный запрос пришёл дважды одновременно. */
+CREATE TABLE IF NOT EXISTS inference_nonces (
+  nonce   TEXT PRIMARY KEY,
+  usedAt  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inference_nonces_usedAt ON inference_nonces (usedAt);
 
 /* Короткие коды привязки (2.18.0). Зачем отдельная таблица, если уже есть
  * подпись владельца: подпись требует знать адрес ПК, а человек, глядя на
@@ -8272,9 +8396,23 @@ const wsInbound = createWsInbound({
    * меньше лимита: иначе получили бы бесконечную пересылку одной задачи
    * между узлами, которые на ней падают. */
   onWorkerLost: (workerAddress, taskId) => {
-    const row = get('SELECT status, expiresAt, requeues FROM worker_tasks WHERE taskId = ?', [taskId]);
+    const row = get('SELECT status, expiresAt, requeues, signedBound FROM worker_tasks WHERE taskId = ?', [taskId]);
     if (!row || row.status !== 'claimed') return;
     if (Date.now() >= Number(row.expiresAt)) return;
+    /* Подписанную задачу НЕ переназначаем (2.29.30, пункт 4).
+     *
+     * Подпись клиента привязана к адресу воркера: `addr:worker:tier:
+     * hash:nonce:ts`. Вернуть такую строку в пул — значит отдать её
+     * другому узлу, где подпись заведомо не сойдётся. Сервер ответил бы
+     * 400 уже после ожидания, и человек видел бы «ошибка подписи» вместо
+     * настоящей причины — «воркер, которому вы адресовали задачу, отвалился».
+     * Падаем сразу и называем причину: клиент подпишет заново под живого. */
+    if (Number(row.signedBound) === 1) {
+      run(`UPDATE worker_tasks SET status = 'failed', error = 'SIGNED_WORKER_LOST',
+             finishedAt = ? WHERE taskId = ? AND status = 'claimed'`, [Date.now(), taskId]);
+      console.log(`ws: воркер ${String(workerAddress).slice(0, 10)}… потерян — подписанная задача ${taskId} не переназначается`);
+      return;
+    }
     const tries = Number(row.requeues || 0);
     if (tries >= WORKER_TASK_MAX_REQUEUES) {
       console.log(`ws: задача ${taskId} уже возвращалась ${tries} раз — оставляю истекать`);
@@ -8326,6 +8464,30 @@ const P2P_SAFE_TO_REQUEUE = new Set([
   'NO_LOCAL_EXECUTOR', 'UNKNOWN_TASK', 'CHANNEL_GONE',
 ]);
 
+/* Подписанная задача НЕ возвращается в пул (2.29.30, пункт 4).
+ *
+ * Клиент подписал строку `addr:worker:tier:hash:nonce:ts`, и она верна
+ * только для названного адреса. Любой возврат в `pending` с обнулённым
+ * `intendedWorker` отдал бы её другому узлу, где подпись не сойдётся —
+ * человек получил бы 400 «подпись неверна» вместо настоящей причины.
+ *
+ * Функция помечает строку `failed` и возвращает true, если это удалось:
+ * вызывающий код тогда НЕ должен делать requeue. Одно место вместо копии
+ * условия в четырёх ветках — иначе пятая ветка, добавленная позже, снова
+ * откроет ту же дыру. */
+function failSignedBound(taskId, reason) {
+  try {
+    const r = run(`UPDATE worker_tasks SET status = 'failed', error = ?, finishedAt = ?
+                    WHERE taskId = ? AND status IN ('pending','claimed') AND signedBound = 1`,
+      [reason, Date.now(), taskId]);
+    if (r && Number(r.changes) === 1) {
+      console.log(`[dispatch] подписанная задача ${taskId} не переназначается: ${reason}`);
+      return true;
+    }
+  } catch (_e) { /* отказ не должен ломать сам отказ */ }
+  return false;
+}
+
 /* Адреса, у которых открыт авторизованный канал задач.
  * `channels` в ответе моста — единственный способ узнать адрес воркера:
  * без адреса нечем заполнить `workerAddress` при claim, и приём
@@ -8375,6 +8537,12 @@ async function dispatchTaskOverP2p({
    * не может. Если бы её уже схватил WS, статус был бы `claimed`, и функция
    * ничего не меняет. */
   const releaseToPool = (reason) => {
+    /* Подписанная под конкретного воркера задача в пул не уходит: см.
+     * failSignedBound. Отказ сохраняет настоящую причину, а не превращает
+     * её в «подпись неверна» на другом узле. */
+    if (failSignedBound(taskId, 'SIGNED_WORKER_UNAVAILABLE')) {
+      return { attempted: false, reason: 'signed_worker_unavailable' };
+    }
     try {
       run(`UPDATE worker_tasks SET intendedWorker = NULL
            WHERE taskId = ? AND status = 'pending'`, [taskId]);
@@ -8455,6 +8623,9 @@ async function dispatchTaskOverP2p({
   if (!reply || reply.ok !== true) {
     const err = (reply && reply.error) || 'UNKNOWN';
     if (P2P_SAFE_TO_REQUEUE.has(err)) {
+      if (failSignedBound(taskId, 'SIGNED_WORKER_LOST')) {
+        return { attempted: true, delivered: false, reason: 'signed_worker_lost' };
+      }
       run(`UPDATE worker_tasks SET status = 'pending', claimedAt = NULL, workerAddress = NULL,
              intendedWorker = NULL, dispatchedVia = NULL
            WHERE taskId = ? AND status = 'claimed'`, [taskId]);
@@ -8474,6 +8645,12 @@ async function dispatchTaskOverP2p({
      * не связанных с таймаутом исполнения. */
     const err = r.reason || r.error || 'EXEC_FAILED';
     if (P2P_SAFE_TO_REQUEUE.has(err)) {
+      /* Подписанная задача и здесь не переезжает: воркер отказал, но это
+       * не повод отдавать её другому адресу (2.29.30, пункт 4). */
+      if (failSignedBound(taskId, 'SIGNED_WORKER_LOST')) {
+        console.log(`p2p: подписанная задача ${taskId} не переназначается (${err})`);
+        return { attempted: true, delivered: true, executed: false, reason: 'signed_worker_lost' };
+      }
       run(`UPDATE worker_tasks SET status = 'pending', claimedAt = NULL, workerAddress = NULL,
              intendedWorker = NULL, dispatchedVia = NULL
            WHERE taskId = ? AND status = 'claimed'`, [taskId]);
@@ -8511,7 +8688,7 @@ async function dispatchTaskOverP2p({
   return { attempted: true, delivered: true, executed: true, accepted: out.status === 200 };
 }
 
-function enqueueWorkerTask({ prompt, model, tier, workerAddress = null, maxTokens = null, excludeWsAddr = null, forceWsAddr = null, onEnqueued = null, messages = null, canonicalPrompt = null, tools = null }) {
+function enqueueWorkerTask({ prompt, model, tier, workerAddress = null, maxTokens = null, excludeWsAddr = null, forceWsAddr = null, onEnqueued = null, messages = null, canonicalPrompt = null, tools = null, signedBound = false }) {
   const taskId = 'wt_' + crypto.randomBytes(12).toString('hex');
   const now = Date.now();
   const sessionKey = crypto.randomBytes(32);
@@ -8571,10 +8748,11 @@ function enqueueWorkerTask({ prompt, model, tier, workerAddress = null, maxToken
     ? Math.trunc(Number(maxTokens))
     : CONFIG.MAX_TOKENS_PER_TASK;
   run(
-    `INSERT INTO worker_tasks (taskId, encryptedPayload, model, tier, status, createdAt, expiresAt, intendedWorker, maxTokens, promptHash)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+    `INSERT INTO worker_tasks (taskId, encryptedPayload, model, tier, status, createdAt, expiresAt, intendedWorker, maxTokens, promptHash, signedBound)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
     [taskId, encryptWithKey(taskBody, sessionKey), model || null, tier || null, now, now + WORKER_TASK_TTL_MS,
-      workerAddress ? String(workerAddress).toLowerCase() : null, taskMaxTokens, promptHash],
+      workerAddress ? String(workerAddress).toLowerCase() : null, taskMaxTokens, promptHash,
+      signedBound ? 1 : 0],
   );
 
   /* Коллбек отдаёт taskId СРАЗУ после INSERT, а не в resolve. Private Swarm
@@ -8675,6 +8853,11 @@ function enqueueWorkerTask({ prompt, model, tier, workerAddress = null, maxToken
          * таймауту, хотя рабочий воркер есть. */
         /* Задачу никто не получил — привязку снимаем, иначе строка останется
          * нацеленной на сокет, которого уже нет, и poll её не отдаст. */
+        /* Подписанная под этого воркера задача не уходит в общий пул:
+         * подпись содержит его адрес (2.29.30, пункт 4). */
+        if (failSignedBound(taskId, 'SIGNED_WORKER_LOST')) {
+          return;
+        }
         run(`UPDATE worker_tasks SET status = 'pending', claimedAt = NULL, workerAddress = NULL,
                intendedWorker = NULL, dispatchedVia = NULL
              WHERE taskId = ? AND status = 'claimed'`, [taskId]);
@@ -11058,6 +11241,10 @@ async function runInference(req, res) {
         canonicalPrompt,
         tools: agentCtx ? agentCtx.tools : null,
         model: modelId || body.model || null, tier, workerAddress, maxTokens,
+        /* Клиент подписал запрос ПОД этого воркера — задача не переносится
+         * на другого при потере узла (2.29.30, пункт 4). Подпись содержит
+         * адрес, и на другом адресе она заведомо не сойдётся. */
+        signedBound: Boolean(sig.present && sig.valid),
       });
       result = {
         source: 'live_llm',

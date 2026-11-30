@@ -14,10 +14,18 @@
  * «выглядит правильно»; логика здесь проверяется тестом §67.
  *
  * КАНОНИЧЕСКАЯ СТРОКА (server.js, checkInferenceSignature):
- *     clientAddress:workerAddress:tier:sha256(prompt)
+ *     clientAddress:workerAddress:tier:sha256(prompt):nonce:timestamp
  * Порядок и разделитель фиксированы. tier — строкой (`base`, не `1`).
  * Пустой `workerAddress` — это облачный путь (Tier 6), и сервер подставляет
  * пустую строку сам; двоеточие при этом остаётся, а не пропадает.
+ *
+ * ЗАЧЕМ nonce И timestamp (2.29.30, replay-защита). Без них подпись
+ * бессрочна: перехваченный запрос (или тот же запрос, отправленный второй
+ * раз) проходит проверку повторно и списывает деньги ещё раз. `timestamp`
+ * ограничивает окно ±5 минут, `nonce` делает каждый запрос одноразовым:
+ * сервер гасит его атомарно и второй раз отвечает `nonce_reused`.
+ * Оба поля входят в подпись, поэтому подменить их, не пересобирая подпись,
+ * нельзя — иначе replay-защита обходилась бы правкой тела в пути.
  *
  * ЧЕГО ЭТО НЕ ДЕЛАЕТ. Не читает IndexedDB и не хранит ключ: ключ — это
  * неизвлекаемый `CryptoKey` в `app.js`, здесь он только аргумент.
@@ -45,8 +53,8 @@
    * подписывает готовую строку. Две копии строки разошлись бы на первой
    * правке, и расхождение проявилось бы как 400 без понятной причины.
    *
-   * @param {object} a { clientAddress, workerAddress, tier, promptHash }
-   * @returns {string} `addr:worker:tier:hash`
+   * @param {object} a { clientAddress, workerAddress, tier, promptHash, nonce, timestamp }
+   * @returns {string} `addr:worker:tier:hash:nonce:ts`
    */
   function payloadOf(a) {
     const g = a || {};
@@ -56,23 +64,57 @@
     /* Пустой workerAddress — законный облачный путь. `String(null)` дал бы
      * `'null'` в строке подписи, то есть гарантированное несовпадение. */
     const worker = String(g.workerAddress == null ? '' : g.workerAddress);
-    return [String(g.clientAddress || ''), worker, tier, String(g.promptHash || '')].join(':');
+    /* nonce — защита от повторного использования, timestamp — от старого
+     * запроса. Оба в подписи, иначе их можно подменить на лету. */
+    const nonce = String(g.nonce == null ? '' : g.nonce);
+    const ts = String(g.timestamp == null ? '' : g.timestamp);
+    return [String(g.clientAddress || ''), worker, tier, String(g.promptHash || ''), nonce, ts].join(':');
+  }
+
+  /** Случайный nonce. `randomUUID` есть в браузере и Node 19+; fallback на
+   * getRandomValues, и только в самом крайнем случае — Math.random (последний
+   * годится лишь как совместимость: на проде используется crypto). */
+  function newNonce(cryptoObj) {
+    const c = cryptoObj || root.crypto;
+    if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+    if (c && typeof c.getRandomValues === 'function') {
+      const b = new Uint8Array(16);
+      c.getRandomValues(b);
+      return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+    }
+    return 'n' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  /** Нормализация промпта перед хешем — БАЙТ В БАЙТ как на сервере
+   * (`normalizePromptForHash` в server.js, 2.29.30).
+   *
+   * ЧТО И ПОЧЕМУ. Только перевод строки: `\r\n` (Windows) и `\r` (старый
+   * Mac) → `\n`. Браузер из textarea и HTTP-слой нормализуют по-разному, и
+   * эти два перевода — единственная замена, которая обязана совпасть.
+   *
+   * ЧЕГО ЗДЕСЬ НЕТ: `trim()`. Обрезка пробелов меняет длину текста, и если
+   * клиент хеширует до неё, а сервер после — подпись расходится на каждом
+   * промпте с ведущим/хвостовым пробелом, то есть на каждом вставленном из
+   * буфера. `trim` делается ДО формирования `body.prompt`, но не между
+   * подписью и проверкой. */
+  function normalizePrompt(prompt) {
+    return String(prompt == null ? '' : prompt).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   }
 
   /** sha256(prompt) в hex — ровно то, что сервер считает у себя. */
   async function promptHashOf(prompt, subtle) {
     const s = subtle || (root.crypto && root.crypto.subtle);
     if (!s) throw new Error('NO_WEBCRYPTO');
-    const digest = await s.digest('SHA-256', new TextEncoder().encode(String(prompt ?? '')));
+    const digest = await s.digest('SHA-256', new TextEncoder().encode(normalizePrompt(prompt)));
     return toHex(digest);
   }
 
   /**
    * Подписать запрос `/inference`.
    *
-   * @param {object} args { clientAddress, prompt, tier, workerAddress, privateKey }
+   * @param {object} args { clientAddress, prompt, tier, workerAddress, privateKey, nonce, timestamp }
    * @param {object} [opts] { subtle } — подмена для теста
-   * @returns {Promise<{ok:true, payload:string, signature:string}>|{ok:false, error:string}>}
+   * @returns {Promise<{ok:true, payload:string, signature:string, nonce:string, timestamp:number}>|{ok:false, error:string}>}
    */
   async function sign(args, opts) {
     const a = args || {};
@@ -83,16 +125,23 @@
     if (!subtle) return { ok: false, error: 'NO_WEBCRYPTO' };
     try {
       const promptHash = a.promptHash || await promptHashOf(a.prompt, subtle);
+      /* nonce и timestamp создаются ЗДЕСЬ, если не переданы: sign() — один
+       * запрос, значит одна подпись и один nonce. Вызывающий может передать
+       * свои (тест), но по умолчанию гарантия одноразовости не на нём. */
+      const nonce = a.nonce || newNonce(o.cryptoObj);
+      const timestamp = a.timestamp != null ? Number(a.timestamp) : Date.now();
       const payload = payloadOf({
         clientAddress: a.clientAddress,
         workerAddress: a.workerAddress,
         tier: a.tier,
         promptHash,
+        nonce,
+        timestamp,
       });
       const sig = await subtle.sign(
         { name: 'Ed25519' }, a.privateKey, new TextEncoder().encode(payload),
       );
-      return { ok: true, payload, signature: bytesToB64(sig) };
+      return { ok: true, payload, signature: bytesToB64(sig), nonce, timestamp };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }
@@ -117,7 +166,7 @@
     return /^0x[0-9a-f]{40}$/i.test(String(addr || '')) ? String(addr) : null;
   }
 
-  const api = { payloadOf, promptHashOf, sign, pickWorker, bytesToB64 };
+  const api = { payloadOf, promptHashOf, sign, pickWorker, bytesToB64, newNonce, normalizePrompt };
 
   if (typeof window !== 'undefined') window.TarNetClientSign = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

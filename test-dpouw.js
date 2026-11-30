@@ -13077,9 +13077,12 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
 
     /* Формула сервера повторена дословно (server.js, checkInferenceSignature).
      * Если сервер её поменяет, 70.1 покраснеет — и это правильный сигнал:
-     * тогда должен меняться и модуль, иначе клиент снова начнёт получать 400. */
-    const srvPayload = (clientAddress, workerAddress, tier, promptHash) =>
-      [clientAddress, workerAddress || '', String(tier), promptHash].join(':');
+     * тогда должен меняться и модуль, иначе клиент снова начнёт получать 400.
+     *
+     * С 2.29.30 строка шестичастная: добавлены nonce и timestamp (защита от
+     * replay). Порядок фиксирован и совпадает с серверным проверочным кодом. */
+    const srvPayload = (clientAddress, workerAddress, tier, promptHash, nonce, ts) =>
+      [clientAddress, workerAddress || '', String(tier), promptHash, String(nonce), String(ts)].join(':');
 
     const CLIENT = '0x' + 'a1'.repeat(20);
     const WORKER = '0x' + 'b2'.repeat(20);
@@ -13088,17 +13091,17 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
 
     /* ---------- 70.1 строка байт-в-байт с серверной ---------- */
     const forms = [
-      { clientAddress: CLIENT, workerAddress: WORKER, tier: 'base', promptHash: HASH_A },
-      { clientAddress: CLIENT, workerAddress: WORKER, tier: '1', promptHash: HASH_A },
+      { clientAddress: CLIENT, workerAddress: WORKER, tier: 'base', promptHash: HASH_A, nonce: 'n-aaa', timestamp: 1764446400000 },
+      { clientAddress: CLIENT, workerAddress: WORKER, tier: '1', promptHash: HASH_A, nonce: 'n-bbb', timestamp: 1764446400001 },
       /* Облачный путь: пустой адрес воркера. Здесь наивная реализация дала бы
        * `'null'` через String(null) — и подпись не сошлась бы никогда. */
-      { clientAddress: CLIENT, workerAddress: '', tier: '6', promptHash: HASH_A },
-      { clientAddress: CLIENT, workerAddress: null, tier: 'expert', promptHash: HASH_B },
+      { clientAddress: CLIENT, workerAddress: '', tier: '6', promptHash: HASH_A, nonce: 'n-ccc', timestamp: 1764446400002 },
+      { clientAddress: CLIENT, workerAddress: null, tier: 'expert', promptHash: HASH_B, nonce: 'n-ddd', timestamp: 1764446400003 },
     ];
     const shapeDiffs = [];
     for (const f of forms) {
       const mine = cs.payloadOf(f);
-      const srv = srvPayload(f.clientAddress, f.workerAddress, f.tier, f.promptHash);
+      const srv = srvPayload(f.clientAddress, f.workerAddress, f.tier, f.promptHash, f.nonce, f.timestamp);
       if (mine !== srv) shapeDiffs.push({ mine, srv });
     }
     ok('70.1 строка подписи = серверная на 4 формах (вкл. облачную)',
@@ -13223,6 +13226,77 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       Number(cacheV70) >= 46, cacheV70);
     ok('70.9d client-sign.js в предзагрузке (офлайн не теряет подпись)',
       /'\/app\/client-sign\.js'/.test(swSrc70), 'в ASSETS');
+
+    /* ---------- 70.10 replay-защита: nonce и timestamp едут с подписью ----------
+     * Без nonce подпись бессрочна: перехваченный запрос проходит повторно.
+     * Проверяем не «поле есть», а что два вызова дают РАЗНЫЕ nonce — иначе
+     * одноразовость была бы только на словах. */
+    const signedA = await cs.sign({
+      clientAddress, prompt: PROMPT, tier: 'base', workerAddress: WORKER, privateKey: kp.privateKey,
+    });
+    const signedB = await cs.sign({
+      clientAddress, prompt: PROMPT, tier: 'base', workerAddress: WORKER, privateKey: kp.privateKey,
+    });
+    ok('70.10a sign() возвращает nonce и timestamp',
+      Boolean(signedA.nonce) && Number.isFinite(signedA.timestamp),
+      { nonce: String(signedA.nonce).slice(0, 8), ts: signedA.timestamp });
+    ok('70.10b два вызова дают разные nonce (одноразовость не на словах)',
+      signedA.nonce !== signedB.nonce, 'разные');
+    ok('70.10c nonce и timestamp входят в строку подписи',
+      signedA.payload.split(':').length === 6
+        && signedA.payload.split(':')[4] === String(signedA.nonce)
+        && signedA.payload.split(':')[5] === String(signedA.timestamp),
+      signedA.payload.split(':').length + ' частей');
+
+    /* ---------- 70.11 подмена nonce ломает подпись ----------
+     * Если бы nonce лежал рядом с подписью, а не в ней, replay обходился бы
+     * правкой поля в теле. Проверяем той же операцией, что verifyPayload. */
+    const nonceSwapped = cs.payloadOf({
+      clientAddress, workerAddress: WORKER, tier: 'base',
+      promptHash: signedA.payload.split(':')[3],
+      nonce: 'n-подменённый', timestamp: signedA.timestamp,
+    });
+    const nonceOk = crypto.verify(
+      null, Buffer.from(nonceSwapped, 'utf8'), pubPem, Buffer.from(signedA.signature, 'base64'),
+    );
+    ok('70.11 другой nonce — подпись не сходится', nonceOk === false, 'verify=false');
+
+    /* ---------- 70.12 строгая нормализация промпта ----------
+     * Хеш обязан считаться над ОДНИМ байтовым представлением. `\r\n` и `\r`
+     * нормализуются к `\n`; пробелы НЕ обрезаются — иначе подпись расходится
+     * на любом промпте, вставленном из буфера. */
+    ok('70.12a \\r\\n нормализуется к \\n',
+      cs.normalizePrompt('a\r\nb') === 'a\nb', JSON.stringify(cs.normalizePrompt('a\r\nb')));
+    ok('70.12b одиночный \\r нормализуется к \\n',
+      cs.normalizePrompt('a\rb') === 'a\nb', JSON.stringify(cs.normalizePrompt('a\rb')));
+    ok('70.12c пробелы НЕ обрезаются (trim не применяется)',
+      cs.normalizePrompt('  x  ') === '  x  ', JSON.stringify(cs.normalizePrompt('  x  ')));
+    const srvNormHash = crypto.createHash('sha256')
+      .update('a\nb', 'utf8').digest('hex');
+    const cliNormHash = await cs.promptHashOf('a\r\nb', crypto.webcrypto.subtle);
+    ok('70.12d хеш CRLF-промпта = серверный хеш LF-промпта',
+      cliNormHash === srvNormHash, cliNormHash.slice(0, 16));
+
+    /* ---------- 70.13 серверная сторона replay-защиты и отвала воркера ----------
+     * Читаем исходник сервера С ДИСКА, а не по HTTP: `server.js` не отдаётся
+     * статикой (раздаются только `/app` и `/ui`), и запрос `api('/server.js')`
+     * возвращал 404 — тест краснел на верном коде, то есть мерил сам себя.
+     * Диск — единственный источник, который для исходника честен. */
+    const srvSrc70 = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+    ok('70.13a сервер: окно подписи 5 минут',
+      /INFERENCE_SIGNATURE_WINDOW_MS = 5 \* 60 \* 1000/.test(srvSrc70), '5 мин');
+    ok('70.13b сервер: таблица одноразовых nonce с PRIMARY KEY',
+      /CREATE TABLE IF NOT EXISTS inference_nonces[\s\S]{0,200}nonce\s+TEXT PRIMARY KEY/.test(srvSrc70),
+      'inference_nonces');
+    ok('70.13c сервер: повтор nonce отклоняется кодом NONCE_REUSED',
+      /NONCE_REUSED/.test(srvSrc70), 'код есть');
+    ok('70.13d сервер: нормализация промпта без trim',
+      /function normalizePromptForHash[\s\S]{0,300}replace\(\/\\r\\n\/g, '\\n'\)/.test(srvSrc70)
+        && !/normalizePromptForHash[\s\S]{0,300}\.trim\(\)/.test(srvSrc70),
+      'перевод строки, без trim');
+    ok('70.13e сервер: подписанная задача не переназначается (SIGNED_WORKER_LOST)',
+      /function failSignedBound/.test(srvSrc70) && /SIGNED_WORKER_LOST/.test(srvSrc70),
+      'failSignedBound');
   }
 
   console.log('\n' + '─'.repeat(50));

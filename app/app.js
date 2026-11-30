@@ -1811,7 +1811,16 @@ async function signInference({ clientAddress, prompt, tier, modelId }) {
     privateKey: IDENTITY.privKey,
   });
   if (!out.ok) return out;
-  return { ok: true, workerAddress, signature: out.signature };
+  /* nonce и timestamp возвращаются вместе с подписью: сервер проверяет их
+   * ПЕРЕД криптографией и гасит nonce атомарно. Отправить подпись, но не
+   * отправить nonce, значит получить SIGNATURE_FIELDS_MISSING (2.29.30). */
+  return {
+    ok: true,
+    workerAddress,
+    signature: out.signature,
+    nonce: out.nonce,
+    timestamp: out.timestamp,
+  };
 }
 
 async function sendPrompt(prompt, opts = {}) {
@@ -1977,6 +1986,11 @@ async function sendPrompt(prompt, opts = {}) {
       if (signed.ok) {
         body.workerAddress = signed.workerAddress;
         body.client_signature = signed.signature;
+        /* nonce и timestamp едут рядом с подписью, но ВХОДЯТ в неё:
+         * сервер отклоняет их подмену (строка подписи не сойдётся) и
+         * гасит nonce атомарно. Без этих полей — SIGNATURE_FIELDS_MISSING. */
+        body.nonce = signed.nonce;
+        body.timestamp = signed.timestamp;
       } else if (signed.error === 'NO_WORKER') {
         /* Воркеров не знаем — адрес не называем и подпись не шлём. Сервер
          * сам ответит 503 no_workers, и человек увидит причину, а не 401. */
@@ -2009,6 +2023,8 @@ async function sendPrompt(prompt, opts = {}) {
       delete body.clientAddress;
       delete body.client_signature;
       delete body.workerAddress;
+      delete body.nonce;
+      delete body.timestamp;
       noWallet = true;
       res = await call('/inference', reqOpts);
     }
