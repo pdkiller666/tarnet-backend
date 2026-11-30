@@ -770,6 +770,14 @@
      поэтому ключ агента может быть неизвлекаемым — exportKey('jwk') больше
      не нужен. Подключён ДО agents.js: тот берёт globalThis.TarnetEd25519. -->
 <script src="/app/vendor/ed25519.js"></script>
+<!-- JCS ДО app.js: грант подписывается канонической строкой, и app.js
+     обращается к window.TarNetJCS в момент вызова. Загрузив его после,
+     мы получили бы NO_JCS на первом же гранте — при том, что скрипт есть. -->
+<script src="/app/jcs.js"></script>
+<!-- Сборка и подпись гранта — ДО app.js: app.js вызывает
+     window.TarNetGrantSign в момент подписи. Модуль без DOM и
+     без IndexedDB — поэтому его грузит и тест §66, а не только страница. -->
+<script src="/app/grant-sign.js"></script>
 <script src="/app/app.js"></script>
 <script src="/app/knowledge.js"></script>
 <!-- WebRTC-клиент (2.29.10, Этап 10). Отдельным файлом, а не внутри

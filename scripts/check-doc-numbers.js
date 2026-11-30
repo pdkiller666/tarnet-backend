@@ -149,11 +149,11 @@ function parseMasterPlan(text) {
   if (!text) return out;
   out.version = firstVersionAfter(text, String.raw`Версия:`);
 
-  const line = text.split('\n').find((l) => /проверок в\s*`?verify\.sh`?/.test(l)) || null;
+  const line = text.split('\n').find((l) => /провер(?:ок|ки|ка) в\s*`?verify\.sh`?/.test(l)) || null;
   out.line = line;
   if (!line) return out;
 
-  const tot = line.match(/\*\*(\d+)\s+проверок в/);
+  const tot = line.match(/\*\*(\d+)\s+провер(?:ок|ки|ка) в/);
   if (tot) out.total = Number(tot[1]);
 
   /* Цепочка слагаемых: только цифры и плюсы, не менее трёх слагаемых.
@@ -310,10 +310,10 @@ function parseManifestCore(text) {
   const lines = text.split('\n');
   const start = lines.findIndex((l) => /^##\s*4\./.test(l));
   const scope = start >= 0 ? lines.slice(start) : lines;
-  const line = scope.find((l) => /проверок в десяти наборах/.test(l) && /Проверяется запросами|прогоном/.test(l))
-    || scope.find((l) => /проверок в десяти наборах/.test(l)) || '';
+  const line = scope.find((l) => /провер(?:ок|ки|ка) в десяти наборах/.test(l) && /Проверяется запросами|прогоном/.test(l))
+    || scope.find((l) => /провер(?:ок|ки|ка) в десяти наборах/.test(l)) || '';
   if (!line) return out;
-  const tot = line.match(/\*{0,2}(\d+)\s+проверок в десяти наборах/);
+  const tot = line.match(/\*{0,2}(\d+)\s+провер(?:ок|ки|ка) в десяти наборах/);
   if (tot) out.total = Number(tot[1]);
   const from = line.indexOf('dpouw');
   if (from >= 0) {

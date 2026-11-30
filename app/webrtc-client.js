@@ -36,6 +36,13 @@
   const CHANNEL_OPEN_TIMEOUT_MS = 12000;
   const SIGNAL_HTTP_TIMEOUT_MS = 20000;
   const MAX_SDP_CHARS = 100000;
+  /* Предел промпта в кадре задачи — из спеки §5 и `task-handler.js`
+   * (`MAX_PROMPT_BYTES`). Считается в БАЙТАХ UTF-8, а не в символах:
+   * кириллица даёт два байта на символ, и предел в символах пропустил бы
+   * кадр вдвое больше воркерного. Значение одно на обе стороны —
+   * расхождение дало бы клиент, который "влезает", а воркер отвечает
+   * E_TOKENS/payload_bytes. */
+  const MAX_PROMPT_BYTES = 32 * 1024;
 
   /* Отдельная строка, а не часть текста ошибки: тест и человек ищут
    * именно её, и она не должна меняться вместе с формулировкой причины. */
@@ -258,6 +265,38 @@
             channel.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
             return { ok: true };
           },
+
+          /* Кадр задачи (спека §5): `{type:'task', grant, prompt}`.
+           *
+           * ЗАЧЕМ ОТДЕЛЬНЫЙ МЕТОД, А НЕ `send()` С ОБЪЕКТОМ.
+           * Право и содержимое — разные вещи, и отправить промпт без гранта
+           * значит получить гарантированный отказ `E_SIG/grant_missing`,
+           * который клиент прочитает как «меня не пустили», а не «забыли
+           * подписать». Проверка здесь — не дубль воркерной, а ранний отказ:
+           * до сети, с точной причиной.
+           *
+           * Что НЕ проверяется: подпись. Это дело воркера — у него ключ
+           * клиента приезжает в гранте, а у нас нет смысла проверять самих
+           * себя. Здесь — только форма и пределы кадра. */
+          sendTask(task) {
+            const t = task || {};
+            if (channel.readyState !== 'open') {
+              return { ok: false, error: 'CHANNEL_CLOSED', detail: channel.readyState };
+            }
+            if (!t.grant || typeof t.grant !== 'object' || !t.grant.signature) {
+              return { ok: false, error: 'GRANT_MISSING', detail: 'грант не подписан: сначала TarNetGrant.signGrant()' };
+            }
+            const prompt = typeof t.prompt === 'string' ? t.prompt : '';
+            if (!prompt) return { ok: false, error: 'PROMPT_MISSING' };
+            /* UTF-8, а не `length`: русский промпт в 20 КиБ символов —
+             * это ~40 КиБ байт, и предел кадра считается в байтах. */
+            const promptBytes = new TextEncoder().encode(prompt).length;
+            if (promptBytes > MAX_PROMPT_BYTES) {
+              return { ok: false, error: 'PROMPT_TOO_LARGE', detail: `${promptBytes} > ${MAX_PROMPT_BYTES}` };
+            }
+            channel.send(JSON.stringify({ type: 'task', grant: t.grant, prompt }));
+            return { ok: true, taskId: t.grant.taskId };
+          },
           close: closeAll,
           state() { return { connection: pc.connectionState, channel: channel.readyState }; },
         },
@@ -277,7 +316,7 @@
     ICE_SERVERS,
     FALLBACK_LOG,
     /* Константы — чтобы тест сверял их, а не литералы в двух местах. */
-    CONST: { CHANNEL_LABEL, ICE_GATHER_TIMEOUT_MS, CHANNEL_OPEN_TIMEOUT_MS, MAX_SDP_CHARS },
+    CONST: { CHANNEL_LABEL, ICE_GATHER_TIMEOUT_MS, CHANNEL_OPEN_TIMEOUT_MS, MAX_SDP_CHARS, MAX_PROMPT_BYTES },
   };
 
   if (typeof window !== 'undefined') window.TarNetWebRTC = api;

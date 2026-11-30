@@ -281,6 +281,71 @@ function makeNonce() {
   return idB64Url(b);
 }
 
+/* ---------- TaskGrant: право клиента положить задачу в канал (2.29.28) ----------
+ *
+ * ЧТО ЭТО ЗАКРЫВАЕТ. До этой правки воркер умел ПРОВЕРЯТЬ грант
+ * (`p2p-node/task-grant.js`, покрыт §64 `test-dpouw.js`), а браузер не умел
+ * его ВЫПИСАТЬ: `crypto.subtle.sign` есть, а канонической строки нет, потому
+ * что в PWA не было JCS. Половина Этапа 10 (транспорт) стояла без второй
+ * половины (право на задачу) — `{type:'task'}` отправить было нечем.
+ *
+ * ГДЕ ЛОГИКА. Не здесь. Сборка полей и подпись живут в `/app/grant-sign.js`
+ * по одной причине: эта функция обязана сойтись байт в байт с воркером, а
+ * `app.js` — 3900 строк с DOM, которые нельзя выполнить в `test-dpouw.js`,
+ * не поднимая страницу. Логика в файле, который тест грузит `require`'ом,
+ * проверяется; логика в `app.js` — только «выглядит правильно».
+ *
+ * РОЛЬ ЭТОГО БЛОКА. Мост между ключом и модулем. Ключ — неизвлекаемый
+ * `CryptoKey` в IndexedDB, он доступен только здесь (`IDENTITY`), и наружу
+ * не отдаётся никогда: наружу уходит подписанный объект. Плюс номер эпохи
+ * с сервера: `GENESIS_TS`/`EPOCH_DURATION_SEC` — серверные константы, и
+ * браузер, считающий эпоху по своей копии, разошёлся бы после правки конфига.
+ */
+let GRANT_EPOCH = { value: 0, at: 0 };
+async function currentEpoch() {
+  if (Date.now() - GRANT_EPOCH.at < 60000 && GRANT_EPOCH.value > 0) return GRANT_EPOCH.value;
+  try {
+    const res = await fetch('/health');
+    const json = await res.json();
+    const idx = json && json.epoch && Number(json.epoch.index);
+    if (Number.isFinite(idx) && idx >= 0) {
+      GRANT_EPOCH = { value: idx, at: Date.now() };
+      return idx;
+    }
+  } catch (_e) { /* сеть недоступна — отдадим 0, воркер примет по монотонности */ }
+  return GRANT_EPOCH.value || 0;
+}
+
+/** Подписать грант ключом устройства. Вся проверка формы и JCS — в модуле. */
+async function signGrant(args) {
+  const a = args || {};
+  if (!IDENTITY || !IDENTITY.privKey) {
+    return { ok: false, error: 'NO_KEY', detail: 'ключ устройства недоступен (IndexedDB или WebCrypto Ed25519)' };
+  }
+  const mod = window.TarNetGrantSign;
+  if (!mod) return { ok: false, error: 'NO_GRANT_MODULE', detail: 'не загружен /app/grant-sign.js' };
+  const epoch = a.epoch != null ? Number(a.epoch) : await currentEpoch();
+  return mod.signGrant({
+    taskId: a.taskId,
+    modelId: a.modelId,
+    modelHash: a.modelHash,
+    maxTokens: a.maxTokens,
+    clientAddress: IDENTITY.address,
+    clientPubkey: mod.rawPubHexFromSpki(IDENTITY.pubSpki),
+    workerAddress: a.workerAddress,
+    epoch,
+    nonce: a.nonce,
+    privateKey: IDENTITY.privKey,
+  });
+}
+
+window.TarNetGrant = {
+  signGrant,
+  currentEpoch,
+  get address() { return IDENTITY ? IDENTITY.address : null; },
+  get ready() { return !!(IDENTITY && IDENTITY.privKey && window.TarNetJCS && window.TarNetGrantSign); },
+};
+
 /* Старый демо-адрес сохраняем только для показа: молча стирать данные,
  * которые человек видел на экране, нельзя. */
 (function rememberLegacy() {

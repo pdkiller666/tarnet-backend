@@ -12774,6 +12774,185 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       { status: ur.status, code: ur.body?.code });
   }
 
+  /* ===== 68. Грант из браузера: JCS байт-в-байт, подпись принята воркером =====
+   *
+   * ПОЧЕМУ ЭТОТ БЛОК ВООБЩЕ НУЖЕН. §64 проверяет воркер: он ПРИНИМАЕТ или
+   * ОТКЛОНЯЕТ грант, подписанный в Node тем же `signGrant`. Но браузер
+   * подписывает ДРУГИМ криптопровайдером (`crypto.subtle`, неизвлекаемый
+   * `CryptoKey` из IndexedDB) и ДРУГОЙ копией JCS (`app/jcs.js`, потому что
+   * корневой — CommonJS и в PWA его нет). Обе стороны могут быть «зелёными»
+   * по отдельности и не сойтись вместе: расхождение канонизации даёт подпись,
+   * которая «есть», но не проверяется. Такой дефект виден только на живой
+   * машине, то есть поздно.
+   *
+   * ЧТО ЗДЕСЬ ДОКАЗЫВАЕТСЯ, а не предполагается:
+   *  68.1  браузерный JCS даёт ТЕ ЖЕ байты, что корневой, на 8 трудных формах;
+   *  68.2  оба отвергают NaN (иначе подписали бы не то, что показали);
+   *  68.3  грант, собранный и подписанный путём браузера, проходит `verifyGrant`;
+   *  68.4  подмена поля после подписи ломает подпись (E_SIG/bad_signature);
+   *  68.5  форма проверяется ДО подписи (пустая модель → NO_MODEL);
+   *  68.6  строка подписи не зависит от поля `signature`;
+   *  68.7  кадр задачи из браузерного гранта даёт `result` в обработчике;
+   *  68.8  без гранта обработчик отвечает E_SIG/grant_missing;
+   *  68.9  `webrtc-client.sendTask` существует и держит предел промпта.
+   */
+  section('68. Браузерный грант: JCS байт-в-байт, подпись WebCrypto принята воркером');
+  {
+    const tg = await import('./p2p-node/task-grant.js');
+    const th = await import('./p2p-node/task-handler.js');
+    const rootJcs = require('./jcs.js');
+    const appJcs = require('./app/jcs.js');
+    const gs = require('./app/grant-sign.js');
+
+    /* ---------- 68.1 / 68.2 канонизация ---------- */
+    /* Формы выбраны не «покрасивее»: каждая ломает наивный канонизатор.
+     * Порядок ключей, вложенность, числа в экспоненте, кириллица в ключах и
+     * значениях, `undefined` в объекте и в массиве, пустые контейнеры. */
+    const cases = [
+      { b: 1, a: 2 },
+      { a: [1, 2, { z: 1, y: 2 }] },
+      { s: 'кириллица «ё» \n\t"q" \\' },
+      { n: [0, 1, -1, 1e21, 1e-7, 3.14159] },
+      { u: undefined, k: 1 },
+      { arr: [undefined, 1] },
+      { 'б': 1, 'a': 2, 'Ё': 3 },
+      { deep: { c: { d: [{}, []] } } },
+    ];
+    const diffs = [];
+    for (const c of cases) {
+      let a = null, b = null;
+      try { a = rootJcs.stringify(c); } catch (e) { a = 'ERR:' + e.message; }
+      try { b = appJcs.stringify(c); } catch (e) { b = 'ERR:' + e.message; }
+      if (a !== b) diffs.push({ root: a, app: b });
+    }
+    ok('68.1 браузерный JCS = корневой на 8 формах (байт-в-байт)',
+      diffs.length === 0, diffs);
+
+    const rejectsNaN = (fn) => { try { fn({ x: NaN }); return false; } catch (_e) { return true; } };
+    ok('68.2 NaN отвергнут обоими канонизаторами',
+      rejectsNaN(rootJcs.stringify) && rejectsNaN(appJcs.stringify),
+      { root: rejectsNaN(rootJcs.stringify), app: rejectsNaN(appJcs.stringify) });
+
+    /* ---------- ключи: браузерный путь, как в app.js ---------- */
+    /* `extractable: false` — как в PWA: приватный ключ нельзя выгрузить, но
+     * публичная часть экспортируется. Если бы тест взял извлекаемую пару, он
+     * проверял бы не тот сценарий, что в браузере. */
+    const MODEL = 'qwen2.5-coder:1.5b';
+    const DIGEST = 'a'.repeat(64);
+    const models = async () => [{ name: MODEL, digest: 'sha256:' + DIGEST }];
+
+    const browserKp = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+    const spki = new Uint8Array(await crypto.subtle.exportKey('spki', browserKp.publicKey));
+    const clientPubkey = gs.rawPubHexFromSpki(spki);
+    const clientAddress = tg.addressFromPublicKey(Buffer.from(clientPubkey, 'hex'));
+
+    /* Адрес воркера — из настоящего ключа, а не выдуманная строка: грант
+     * привязан к получателю (2.29.25), и случайный hex прошёл бы форму, но
+     * не смысл. */
+    const wkSeed = crypto.randomBytes(32);
+    const wkPriv = crypto.createPrivateKey({
+      key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), wkSeed]),
+      format: 'der', type: 'pkcs8'
+    });
+    const wkSpki = crypto.createPublicKey(wkPriv).export({ format: 'der', type: 'spki' });
+    const workerAddress = tg.addressFromPublicKey(wkSpki.subarray(wkSpki.length - 32));
+
+    const nsPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-tg68-')), 'ns.json');
+    const store = new tg.NonceStore({ file: nsPath });
+
+    const mkBrowserGrant = async (over = {}) => {
+      const r = await gs.signGrant({
+        modelId: MODEL,
+        modelHash: 'sha256:' + DIGEST,
+        maxTokens: 256,
+        clientAddress,
+        clientPubkey,
+        workerAddress,
+        epoch: 500,
+        privateKey: browserKp.privateKey,
+        ...over,
+      });
+      return r;
+    };
+
+    /* ---------- 68.3 подпись браузера принимается воркером ---------- */
+    const signed = await mkBrowserGrant();
+    ok('68.3 сборка+подпись браузерным путём → ok', signed.ok === true, signed);
+
+    const v = signed.ok
+      ? tg.verifyGrant(signed.grant, { store, models: await models(), workerAddress })
+      : { ok: false, code: 'NO_GRANT' };
+    ok('68.4 подпись WebCrypto принята verifyGrant (адрес и подпись сошлись)',
+      v.ok === true && v.clientAddress === clientAddress && v.taskId === signed.grant.taskId,
+      v.ok ? { taskId: v.taskId, addr: v.clientAddress } : v);
+
+    /* ---------- 68.5 подмена после подписи ---------- */
+    const tampered = Object.assign({}, signed.grant, { maxTokens: 999 });
+    const vt = tg.verifyGrant(tampered, { store, models: await models(), workerAddress });
+    ok('68.5 подмена maxTokens после подписи → E_SIG/bad_signature',
+      vt.ok === false && vt.code === 'E_SIG' && vt.reason === 'bad_signature',
+      vt.code + '/' + vt.reason);
+
+    /* ---------- 68.6 форма до подписи ---------- */
+    const noModel = await gs.signGrant({
+      modelId: '', modelHash: 'sha256:' + DIGEST, maxTokens: 256,
+      clientAddress, clientPubkey, workerAddress, epoch: 1,
+      privateKey: browserKp.privateKey,
+    });
+    ok('68.6 пустая модель отклонена ДО подписи (NO_MODEL)',
+      noModel.ok === false && noModel.error === 'NO_MODEL', noModel);
+
+    const badNonce = await gs.signGrant({
+      modelId: MODEL, modelHash: 'sha256:' + DIGEST, maxTokens: 256,
+      clientAddress, clientPubkey, workerAddress, epoch: 1,
+      nonce: 'not-a-nonce', privateKey: browserKp.privateKey,
+    });
+    ok('68.7 nonce не той формы отклонён до подписи (BAD_NONCE)',
+      badNonce.ok === false && badNonce.error === 'BAD_NONCE', badNonce);
+
+    /* ---------- 68.8 строка подписи не зависит от signature ---------- */
+    const p1 = gs.payloadOf(signed.grant);
+    const p2 = gs.payloadOf(Object.assign({}, signed.grant, { signature: 'AAAA' }));
+    ok('68.8 JCS-строка не зависит от поля signature', p1 === p2 && p1.includes('"taskId"'), p1.slice(0, 60));
+
+    /* ---------- 68.9 / 68.10 кадр задачи через обработчик ---------- */
+    const handler = th.createTaskHandler({
+      store,
+      models,
+      execute: async (t) => ({ ok: true, payload: { response: 'эхо:' + t.prompt } }),
+      seed: wkSeed,
+      workerAddress,
+    });
+
+    const fresh = await mkBrowserGrant();
+    const frame = JSON.parse(await handler(JSON.stringify({
+      type: 'task', grant: fresh.grant, prompt: 'привет'
+    })));
+    ok('68.9 браузерный грант в кадре задачи → result с чеком',
+      frame.type === 'result' && frame.text === 'эхо:привет' &&
+      frame.receipt && frame.receipt.assuranceLevel === 'self_reported',
+      { type: frame.type, text: frame.text, level: frame.receipt && frame.receipt.assuranceLevel });
+
+    const noGrant = JSON.parse(await handler(JSON.stringify({ type: 'task', prompt: 'x' })));
+    ok('68.10 кадр без гранта → E_SIG/grant_missing',
+      noGrant.type === 'error' && noGrant.code === 'E_SIG' && noGrant.reason === 'grant_missing',
+      noGrant.code + '/' + noGrant.reason);
+
+    /* ---------- 68.11 клиент транспорта ---------- */
+    /* `webrtc-client.js` — IIFE с `module.exports`, поэтому грузится и в
+     * Node. Проверяем не «файл есть», а что предел промпта объявлен и равен
+     * воркерному: расхождение дало бы клиент, который «влезает», а воркер
+     * отвечает E_TOKENS/payload_bytes. */
+    const wc = require('./app/webrtc-client.js');
+    const thConst = await import('./p2p-node/task-handler.js');
+    ok('68.11 предел промпта клиента = воркерному (32 КиБ)',
+      wc.CONST && wc.CONST.MAX_PROMPT_BYTES === 32 * 1024 &&
+      wc.CONST.MAX_PROMPT_BYTES === thConst.MAX_PROMPT_BYTES,
+      { client: wc.CONST && wc.CONST.MAX_PROMPT_BYTES, worker: thConst.MAX_PROMPT_BYTES });
+
+    fs.rmSync(path.dirname(nsPath), { recursive: true, force: true });
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {
