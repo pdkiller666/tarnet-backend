@@ -13058,6 +13058,173 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       Number(cacheV69) >= 45, cacheV69);
   }
 
+  /* ===== 70. Подпись клиента для POST /inference =====
+   *
+   * История дефекта (прод 2.29.29, 30.11.2026). Из UI отправка падала с
+   * `Ошибка: CLIENT_SIGNATURE_REQUIRED`, в консоли `POST /inference 401`.
+   * Причина: с 2.29.25 сервер требует подпись, если в теле назван
+   * `clientAddress`, а PWA называла адрес ВСЕГДА и подписи не слала вовсе.
+   * Гейт на сервере был прав, слепым был клиент.
+   *
+   * Что закрепляет тест: каноническая строка `clientAddress:workerAddress:
+   * tier:sha256(prompt)` из модуля совпадает с той, что сервер собирает в
+   * `checkInferenceSignature`, и подпись реально проверяется Ed25519 — той же
+   * операцией, что делает `verifyPayload`. Проверять только «функция есть»
+   * значило бы повторить дефект: код был бы, а строка — другая. */
+  console.log('\n70. Подпись клиента /inference: строка сходится с сервером');
+  {
+    const cs = require('./app/client-sign.js');
+
+    /* Формула сервера повторена дословно (server.js, checkInferenceSignature).
+     * Если сервер её поменяет, 70.1 покраснеет — и это правильный сигнал:
+     * тогда должен меняться и модуль, иначе клиент снова начнёт получать 400. */
+    const srvPayload = (clientAddress, workerAddress, tier, promptHash) =>
+      [clientAddress, workerAddress || '', String(tier), promptHash].join(':');
+
+    const CLIENT = '0x' + 'a1'.repeat(20);
+    const WORKER = '0x' + 'b2'.repeat(20);
+    const HASH_A = 'c3'.repeat(32);
+    const HASH_B = 'd4'.repeat(32);
+
+    /* ---------- 70.1 строка байт-в-байт с серверной ---------- */
+    const forms = [
+      { clientAddress: CLIENT, workerAddress: WORKER, tier: 'base', promptHash: HASH_A },
+      { clientAddress: CLIENT, workerAddress: WORKER, tier: '1', promptHash: HASH_A },
+      /* Облачный путь: пустой адрес воркера. Здесь наивная реализация дала бы
+       * `'null'` через String(null) — и подпись не сошлась бы никогда. */
+      { clientAddress: CLIENT, workerAddress: '', tier: '6', promptHash: HASH_A },
+      { clientAddress: CLIENT, workerAddress: null, tier: 'expert', promptHash: HASH_B },
+    ];
+    const shapeDiffs = [];
+    for (const f of forms) {
+      const mine = cs.payloadOf(f);
+      const srv = srvPayload(f.clientAddress, f.workerAddress, f.tier, f.promptHash);
+      if (mine !== srv) shapeDiffs.push({ mine, srv });
+    }
+    ok('70.1 строка подписи = серверная на 4 формах (вкл. облачную)',
+      shapeDiffs.length === 0, shapeDiffs);
+
+    /* ---------- реальная пара ключей, как в браузере ---------- */
+    /* `extractable: true` только потому, что тесту нужен SPKI для проверки;
+     * подписывает всё равно CryptoKey, как неизвлекаемый ключ из IndexedDB. */
+    const kp = await crypto.webcrypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+    const spki = Buffer.from(await crypto.webcrypto.subtle.exportKey('spki', kp.publicKey));
+    const pubPem = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+    const clientAddress = '0x' + crypto.createHash('sha256').update(spki).digest('hex').slice(0, 40);
+
+    const PROMPT = 'сколько будет 2+2, ответь одним числом';
+    const signed = await cs.sign({
+      clientAddress,
+      prompt: PROMPT,
+      tier: 'base',
+      workerAddress: WORKER,
+      privateKey: kp.privateKey,
+    });
+    ok('70.2 модуль подписал запрос', signed.ok === true, signed.error || 'ok');
+
+    /* Проверка ТОЙ ЖЕ операцией, что в verifyPayload: строка из ответа
+     * сервера, ключ клиента, base64-подпись. Иначе тест проверял бы сам
+     * себя своей же логикой. */
+    const verified = signed.ok && crypto.verify(
+      null, Buffer.from(signed.payload, 'utf8'), pubPem, Buffer.from(signed.signature, 'base64'),
+    );
+    ok('70.3 подпись проходит Ed25519-проверку сервера', verified === true,
+      signed.payload);
+
+    /* ---------- 70.4 подмена промпта ломает подпись ---------- */
+    const hashOther = await cs.promptHashOf(PROMPT + ' ', crypto.webcrypto.subtle);
+    const tampered = cs.payloadOf({
+      clientAddress, workerAddress: WORKER, tier: 'base', promptHash: hashOther,
+    });
+    const tamperOk = crypto.verify(
+      null, Buffer.from(tampered, 'utf8'), pubPem, Buffer.from(signed.signature, 'base64'),
+    );
+    ok('70.4 другой промпт — подпись не сходится', tamperOk === false, 'verify=false');
+
+    /* ---------- 70.5 подмена адреса воркера ломает подпись ---------- */
+    /* Это не теория: именно так ломался бы запрос, если слать подписанный
+     * адрес одного воркера, а сервер по `pickWorker` выбрал другого. */
+    const otherWorker = '0x' + 'e5'.repeat(20);
+    const swapped = cs.payloadOf({
+      clientAddress, workerAddress: otherWorker, tier: 'base', promptHash: signed.payload.split(':')[3],
+    });
+    const swapOk = crypto.verify(
+      null, Buffer.from(swapped, 'utf8'), pubPem, Buffer.from(signed.signature, 'base64'),
+    );
+    ok('70.5 другой воркер — подпись не сходится', swapOk === false, 'verify=false');
+
+    /* ---------- 70.6 promptHashOf = sha256 как на сервере ---------- */
+    const srvHash = crypto.createHash('sha256').update(PROMPT, 'utf8').digest('hex');
+    const modHash = await cs.promptHashOf(PROMPT, crypto.webcrypto.subtle);
+    ok('70.6 sha256(prompt) из модуля = серверный', modHash === srvHash, modHash.slice(0, 16));
+
+    /* ---------- 70.7 выбор воркера по модели ---------- */
+    const wlist = [
+      { workerAddress: '0x' + '11'.repeat(20), model: 'qwen3.5:4b' },
+      { workerAddress: '0x' + '22'.repeat(20), model: 'qwen2.5-coder:1.5b' },
+    ];
+    const picked = cs.pickWorker(wlist, 'qwen2.5-coder:1.5b');
+    ok('70.7a выбирается воркер с нужной моделью',
+      picked === '0x' + '22'.repeat(20), picked);
+    ok('70.7b пустой список — null (а не выдуманный адрес)',
+      cs.pickWorker([], 'x') === null && cs.pickWorker(null, 'x') === null, 'null');
+    ok('70.7c адрес не по форме — null',
+      cs.pickWorker([{ workerAddress: 'not-hex', model: 'm' }], 'm') === null, 'null');
+
+    /* ---------- 70.8 app.js реально шлёт подпись и адрес ---------- */
+    const appRes70 = await api('/app/app.js');
+    const appSrc70 = typeof appRes70.body === 'string' ? appRes70.body : '';
+    /* Границы тела считаем ПОСЛЕ списка параметров, а не от первого `{`:
+     * у sendPrompt в сигнатуре стоит `opts = {}`, и наивный сканер скобок
+     * закрывался на этих фигурных скобках, отдавая 43 байта заголовка.
+     * Тест краснел на верном коде — то есть мерил свою же ошибку. */
+    const sendStart = appSrc70.indexOf('async function sendPrompt');
+    let sendBody = '';
+    if (sendStart >= 0) {
+      let pdepth = 0, bodyOpen = -1;
+      const popen = appSrc70.indexOf('(', sendStart);
+      for (let j = popen; j < appSrc70.length; j++) {
+        if (appSrc70[j] === '(') pdepth++;
+        else if (appSrc70[j] === ')') {
+          pdepth--;
+          if (pdepth === 0) { bodyOpen = appSrc70.indexOf('{', j); break; }
+        }
+      }
+      if (bodyOpen >= 0) {
+        let depth = 0;
+        for (let j = bodyOpen; j < appSrc70.length; j++) {
+          if (appSrc70[j] === '{') depth++;
+          else if (appSrc70[j] === '}') {
+            depth--;
+            if (depth === 0) { sendBody = appSrc70.slice(bodyOpen, j + 1); break; }
+          }
+        }
+      }
+    }
+    ok('70.8a sendPrompt кладёт client_signature',
+      /body\.client_signature\s*=/.test(sendBody), sendBody.length + ' байт');
+    ok('70.8b sendPrompt кладёт workerAddress парой с подписью',
+      /body\.workerAddress\s*=\s*signed\.workerAddress/.test(sendBody), 'пара');
+    ok('70.8c без ключа адрес не называется (иначе гарантированный 401)',
+      /delete body\.clientAddress/.test(sendBody), 'delete есть');
+
+    /* ---------- 70.9 оболочка доставляет файл ---------- */
+    const htmlRes70 = await api('/app/index.html');
+    const htmlSrc70 = typeof htmlRes70.body === 'string' ? htmlRes70.body : '';
+    const csAt = htmlSrc70.indexOf('/app/client-sign.js');
+    const appAt = htmlSrc70.indexOf('/app/app.js"');
+    ok('70.9a index.html грузит client-sign.js', csAt > 0, 'есть');
+    ok('70.9b client-sign.js подключён ДО app.js', csAt > 0 && appAt > 0 && csAt < appAt,
+      { csAt, appAt });
+    const swRes70 = await api('/app/sw.js');
+    const swSrc70 = typeof swRes70.body === 'string' ? swRes70.body : '';
+    const cacheV70 = (swSrc70.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1];
+    ok('70.9c кэш не ниже v46 (подпись доедет до клиента)',
+      Number(cacheV70) >= 46, cacheV70);
+    ok('70.9d client-sign.js в предзагрузке (офлайн не теряет подпись)',
+      /'\/app\/client-sign\.js'/.test(swSrc70), 'в ASSETS');
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

@@ -675,6 +675,10 @@ async function refreshWorkerBanner() {
   try {
     const ws = await call('/worker/status');
     const list = Array.isArray(ws.workers) ? ws.workers : [];
+    /* Список живых воркеров кладём в общую переменную: по нему подписывается
+     * запрос /inference (2.29.30). Второй запрос ради того же списка — это
+     * лишний трафик в лимит, а данные уже здесь. */
+    LIVE_WORKERS = list;
     const me = ADDR.toLowerCase();
     mine = list.some((w) => String(w.workerAddress).toLowerCase() === me);
     model = (list.find((w) => w.model) || {}).model || null;
@@ -900,6 +904,7 @@ async function workerModelsReport() {
   try {
     const ws = await call('/worker/status');
     const list = Array.isArray(ws.workers) ? ws.workers : [];
+    LIVE_WORKERS = list;
     const models = new Set();
     let known = false;
     let ollamaOnline = null; // null = неизвестно
@@ -1743,6 +1748,72 @@ const FALLBACK_REASONS = {
   MODEL_NOT_CONFIGURED: 'На ПК воркера нет ни Ollama, ни облачного ключа — запустите Ollama или выберите «Свой ключ»',
 };
 
+/* ---------- Подпись клиента для POST /inference (2.29.30) ----------
+ *
+ * ЧТО ЭТО ЗАКРЫВАЕТ. С 2.29.25 сервер требует `client_signature`, если в
+ * теле назван `clientAddress`: названный адрес — это плательщик, и без
+ * подписи любой мог бы списать деньги с чужого кошелька. PWA же называла
+ * адрес всегда (`body.clientAddress = ADDR`) и подписи не слала вовсе —
+ * то есть каждый запрос из браузера отвечал 401 CLIENT_SIGNATURE_REQUIRED.
+ * Гейт на сервере был прав, слепым был клиент.
+ *
+ * ПОЧЕМУ АДРЕС ВОРКЕРА ЕДЕТ ВМЕСТЕ С ПОДПИСЬЮ. Канонический payload
+ * включает `workerAddress`, а сервер без него выбирает воркера сам
+ * (`pickWorker`, взвешенный round-robin по живым). Подписать «того, кого я
+ * вижу», а потом получить другого — значит гарантированно не сойтись в
+ * подписи и обменять 401 на 400. Поэтому адрес и подпись уходят парой:
+ * сервер уважает присланный адрес (`server.js`, `let workerAddress = ... body.workerAddress`).
+ *
+ * ЧЕГО ЭТО НЕ ДЕЛАЕТ. Не заменяет P2P-транспорт. Кнопка по-прежнему идёт
+ * в HTTP; `TarNetGrant`/`TarNetWebRTC.sendTask` остаются для следующего шага.
+ * Здесь чинится ровно тот путь, который сейчас ломается.
+ */
+let LIVE_WORKERS = [];
+
+/* Обёртки над `/app/client-sign.js` (2.29.30).
+ *
+ * САМА ЛОГИКА ЗДЕСЬ НЕ ЖИВЁТ: каноническая строка `clientAddress:workerAddress:tier:sha256(prompt)`
+ * и подпись лежат в модуле, который грузит тест §67. Причина та же, что у
+ * `grant-sign.js`: строка подписи обязана совпасть с серверной байт в байт, а
+ * код в `app.js` тестом не выполнить — значит осталась бы проверка
+ * «выглядит правильно». Здесь только доступ к ключу: `IDENTITY.privKey` —
+ * неизвлекаемый `CryptoKey`, наружу не отдаётся никогда.
+ */
+function clientSignModule() {
+  return (typeof window !== 'undefined' && window.TarNetClientSign) || null;
+}
+
+/** Живой воркер для подписи по выбранной модели. `null` — брать нечего. */
+function pickSignWorker(modelId) {
+  const mod = clientSignModule();
+  if (!mod) return null;
+  return mod.pickWorker(LIVE_WORKERS, modelId);
+}
+
+/** Подписать запрос `/inference`. Возвращает `{ok, workerAddress, signature}`.
+ *
+ * Облачный путь (Tier 6) адреса воркера не имеет: там платит провайдер, а не
+ * узел сети. Пустая строка — ровно то, что сервер подставит сам (двоеточие
+ * в строке остаётся, а не пропадает).
+ */
+async function signInference({ clientAddress, prompt, tier, modelId }) {
+  if (!IDENTITY?.privKey) return { ok: false, error: 'NO_KEY' };
+  const mod = clientSignModule();
+  if (!mod) return { ok: false, error: 'NO_SIGN_MODULE' };
+  const t = String(tier || 'base');
+  const workerAddress = t === '6' ? '' : (pickSignWorker(modelId) || '');
+  if (t !== '6' && !workerAddress) return { ok: false, error: 'NO_WORKER' };
+  const out = await mod.sign({
+    clientAddress,
+    prompt,
+    tier: t,
+    workerAddress,
+    privateKey: IDENTITY.privKey,
+  });
+  if (!out.ok) return out;
+  return { ok: true, workerAddress, signature: out.signature };
+}
+
 async function sendPrompt(prompt, opts = {}) {
   if (chatBusy) return;
   const text = String(prompt || '').trim();
@@ -1892,11 +1963,55 @@ async function sendPrompt(prompt, opts = {}) {
       reqOpts.headers = { 'X-Provider-Key': byok };
     }
 
+    /* Подпись клиента и адрес воркера — парой (2.29.30). Без подписи
+     * сервер отвечает 401 на любой названный адрес, а без адреса воркера
+     * подпись не сойдётся с тем, кого сервер выберет сам. */
+    let noWallet = false;
+    if (IDENTITY?.privKey) {
+      const signed = await signInference({
+        clientAddress: body.clientAddress,
+        prompt: body.prompt,
+        tier: body.tier || 'base',
+        modelId,
+      });
+      if (signed.ok) {
+        body.workerAddress = signed.workerAddress;
+        body.client_signature = signed.signature;
+      } else if (signed.error === 'NO_WORKER') {
+        /* Воркеров не знаем — адрес не называем и подпись не шлём. Сервер
+         * сам ответит 503 no_workers, и человек увидит причину, а не 401. */
+        delete body.clientAddress;
+        noWallet = true;
+      }
+    } else {
+      /* Ключа нет (Safari < 17, IndexedDB отказала). Назвать адрес без
+       * подписи — гарантированный 401. Отдаём выбор серверу: он создаст
+       * одноразовый кошелёк под этот вызов и платить с чужого не станет. */
+      delete body.clientAddress;
+      noWallet = true;
+    }
+
     /* Время меряем здесь, на клиенте, и только вокруг запроса. В теле
      * /inference поля длительности нет: подставить «420 мс» из макета значило
      * бы показать измерение, которого не было. */
     const t0 = performance.now();
-    const res = await call('/inference', reqOpts);
+    let res;
+    try {
+      res = await call('/inference', reqOpts);
+    } catch (e) {
+      /* Публичный ключ этого устройства не на сервере: адрес есть, подпись
+       * есть, а проверить её нечем. Это не «подпись неверна» — это
+       * отсутствующая регистрация. Повторяем без адреса один раз, чтобы
+       * чат не умирал на пустой БД, и говорим об этом прямо. */
+      const unknownAddr = e.status === 400
+        && /unknown clientAddress/i.test(String(e.message || ''));
+      if (!unknownAddr || noWallet) throw e;
+      delete body.clientAddress;
+      delete body.client_signature;
+      delete body.workerAddress;
+      noWallet = true;
+      res = await call('/inference', reqOpts);
+    }
     const elapsedMs = Math.round(performance.now() - t0);
 
     /* Кэшбэк показываем из ответа сервера, а не пересчитываем на клиенте:

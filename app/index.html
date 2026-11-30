@@ -778,6 +778,10 @@
      window.TarNetGrantSign в момент подписи. Модуль без DOM и
      без IndexedDB — поэтому его грузит и тест §66, а не только страница. -->
 <script src="/app/grant-sign.js"></script>
+<!-- Подпись клиента для POST /inference (2.29.30) — ДО app.js по той же
+     причине: app.js берёт window.TarNetClientSign в момент отправки
+     запроса, а не при загрузке. Модуль без DOM, грузится тестом §67. -->
+<script src="/app/client-sign.js"></script>
 <script src="/app/app.js"></script>
 <script src="/app/knowledge.js"></script>
 <!-- WebRTC-клиент (2.29.10, Этап 10). Отдельным файлом, а не внутри
