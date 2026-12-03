@@ -13404,6 +13404,33 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     ok('70.16b перезапуск не зацикливается (флаг + только при живом контроллере)',
       /reloadedForShell/.test(appSrc70Disk) && /hadController/.test(appSrc70Disk),
       'hadController + флаг');
+
+    /* ---------- 70.17 reasoning-модель и ложный MODEL_NOT_CONFIGURED ----------
+     * Дефект 03.12.2026 (прод 2.29.31). Дефолт OpenRouter —
+     * `nvidia/nemotron-3.5-lightning:free`, REASONING-модель. При малом
+     * `max_tokens` (PWA просит 16–64) весь бюджет уходит в скрытые
+     * `reasoning_tokens`, а `content` приходит пустым с `finish_reason:
+     * length`. Замер 03.12.2026: `content: ""`, 142 completion-токена,
+     * из них 139 reasoning; тот же запрос с `max_tokens: 400` → `OK`.
+     *
+     * Воркер видел пустоту, бросал «вернул пустой ответ», и `generate()`
+     * отдавал шаблон с `MODEL_NOT_CONFIGURED` — «на ПК нет ни Ollama, ни
+     * ключа», хотя ключ работал и модель отвечала. Проверяем диск: повтор
+     * с бюджетом обязан быть, а причина обязана доехать до шаблона. */
+    const workerSrc70 = fs.readFileSync(path.join(__dirname, 'worker-demo.js'), 'utf8');
+    ok('70.17a пустой content при reasoning-модели → один повтор с бóльшим бюджетом',
+      /reasoning_tokens/.test(workerSrc70)
+        && /finish0 === 'length'/.test(workerSrc70)
+        && /callOnce\(budget\)/.test(workerSrc70),
+      'reasoning_tokens + finish=length → callOnce(budget)');
+    ok('70.17b повтор ограничен одним разом (не цикл «пока не пусто»)',
+      (workerSrc70.match(/callOnce\(/g) || []).length === 3
+        && !/while\s*\(\s*!?response\.trim\(\)/.test(workerSrc70),
+      'три вызова в тексте: объявление + 2 вызова, цикла нет');
+    ok('70.17c код причины облака доезжает до шаблона, а не подменяется на MODEL_NOT_CONFIGURED',
+      /CLOUD_REASONING_ONLY/.test(workerSrc70)
+        && /askFallback\(prompt, cloudErr\.code/.test(workerSrc70),
+      'cloudErr.code → askFallback');
   }
 
   console.log('\n' + '─'.repeat(50));

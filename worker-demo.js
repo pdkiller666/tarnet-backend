@@ -502,20 +502,65 @@ async function askCloud(prompt, requestedModel, maxTokens = null, signal = null,
   const model = asked || conf.model;
 
   const chat = conversation.chatMessagesFor(history, prompt);
-  const res = await fetchAbortable(conf.url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${conf.key}` },
-    body: JSON.stringify({
-      model,
-      messages: chat,
-      ...(Array.isArray(tools) && tools.length ? { tools } : {}),
-      ...(maxTokens ? { max_tokens: maxTokens } : {}),
-    }),
-  }, signal);
-  if (!res.ok) throw new Error(`${conf.name} HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
-  const j = await res.json();
-  const choice = j.choices?.[0]?.message || {};
-  const response = choice.content || '';
+  /* Бюджет токенов и reasoning-модели (2.29.32).
+   *
+   * Дефект: дефолт OpenRouter — `nvidia/nemotron-3.5-lightning:free`, это
+   * REASONING-модель. При малом `max_tokens` (PWA просит 16–64 на короткий
+   * вопрос) весь бюджет уходит в скрытый `reasoning`, а `content` приходит
+   * пустым с `finish_reason: "length"`. Замер 03.12.2026: 142
+   * `completion_tokens`, из них 139 `reasoning_tokens`, `content: ""`.
+   *
+   * Воркер видел пустоту, бросал «вернул пустой ответ» и отдавал шаблон с
+   * `MODEL_NOT_CONFIGURED` — то есть говорил «ни Ollama, ни ключа», хотя
+   * ключ есть и модель ОТВЕТИЛА (только в reasoning). Человек шёл проверять
+   * ключ, которого не нужно трогать.
+   *
+   * Лечение: пустой `content` при `finish_reason: length` — это не «модели
+   * нет», это «бюджета не хватило». Повторяем ОДИН раз с бюджетом по
+   * фактически потраченным reasoning-токенам (×3, минимум 1024). Один повтор,
+   * а не цикл: у reasoning-модели нет гарантии верхней границы, и цикл
+   * «пока не пусто» жёг бы токены владельца без предела. */
+  async function callOnce(budget) {
+    const res = await fetchAbortable(conf.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${conf.key}` },
+      body: JSON.stringify({
+        model,
+        messages: chat,
+        ...(Array.isArray(tools) && tools.length ? { tools } : {}),
+        ...(budget ? { max_tokens: budget } : {}),
+      }),
+    }, signal);
+    if (!res.ok) throw new Error(`${conf.name} HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
+    return res.json();
+  }
+
+  let j = await callOnce(maxTokens);
+  let choice = j.choices?.[0]?.message || {};
+  let response = choice.content || '';
+  /* Признак «съел бюджет на reasoning»: контент пуст, обрезка по длине и
+   * потрачены reasoning-токены. Только при всех трёх повтор осмыслен;
+   * при `finish_reason: content_filter` или пустом ответе без reasoning
+   * больший бюджет ничего не даст — там честнее сразу назвать причину. */
+  const usage0 = j.usage || {};
+  const reasoning0 = Number(usage0.completion_tokens_details?.reasoning_tokens || 0);
+  const finish0 = j.choices?.[0]?.finish_reason;
+  if (!response.trim() && reasoning0 > 0 && finish0 === 'length') {
+    const budget = Math.max(1024, reasoning0 * 3);
+    j = await callOnce(budget);
+    choice = j.choices?.[0]?.message || {};
+    response = choice.content || '';
+    if (!response.trim()) {
+      /* Модель и во второй раз не выдала текст. Код причины обязан
+       * отличать это от «ключа нет»: иначе PWA повторит совет «заведите
+       * ключ» человеку, у которого ключ работает. */
+      const err = new Error(`${conf.name}: reasoning съел бюджет (${reasoning0} ток.) — пустой content`);
+      err.code = 'CLOUD_REASONING_ONLY';
+      err.detail = `finish=${finish0}, reasoning_tokens=${reasoning0}, budget=${budget}`;
+      throw err;
+    }
+    log(`облако: reasoning-модель, повтор с бюджетом ${budget} (было ${maxTokens || '—'}) — ответ получен`);
+  }
   /* P1.1b: у OpenAI-совместимых бэкендов вызовы лежат в `tool_calls`, а
    * текст тогда обычно пуст. Та же причина, что и у Ollama: проверка
    * пустоты ниже сработала бы раньше и убила бы законный запрос. */
@@ -648,11 +693,22 @@ async function generate(prompt, requestedModel, maxTokens = null, signal = null,
     }
   }
   if (GROQ_KEY || OPENROUTER_KEY) {
+    let cloudErr = null;
     try {
       return await askCloud(prompt, requestedModel, maxTokens, signal, history, tools);
     } catch (e) {
       log(`облачный API не ответил (${e.message})`);
+      /* Код причины от облака ДОНОСИМ, а не теряем (2.29.32).
+       *
+       * Дефект: ошибка облака уходила в лог и забывалась, и `askFallback`
+       * получал `MODEL_NOT_CONFIGURED` — «нет ни Ollama, ни ключа». При
+       * `CLOUD_REASONING_ONLY` это прямая ложь: ключ есть, модель ответила
+       * reasoning'ом, а текст не влез в бюджет. PWA показывала «заведите
+       * ключ» человеку, у которого ключ работал. */
+      cloudErr = { code: e && e.code ? e.code : 'CLOUD_ERROR',
+        detail: (e && (e.detail || e.message)) || null };
     }
+    return askFallback(prompt, cloudErr.code, cloudErr.detail, history);
   }
   /* Отменённая задача не должна доехать до шаблона: шаблон — это ответ,
    * который сервер посчитал бы работой. Отдаём отмену вызывающему. */
