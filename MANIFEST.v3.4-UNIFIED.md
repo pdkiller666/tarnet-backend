@@ -111,7 +111,7 @@
 | Батчинг коротких работ | ✅ порог генерации чека — `max(50, tokens_for_nonzero_payout(tier))`: `base` = 50, `nano` = 500, `expert` = 13. Работы ниже порога копятся в `pending_work` и объединяются в следующий чек | `POST /work` → `202 {queued, pending_work, threshold}`; чек несёт `batchedFrom[]` |
 | Идемпотентность `actionId` | ✅ работает: `POST /work` — ключ, а не подсказка. Повтор → `200 {duplicate:true, existing:'receipt'}` (тот же `seq`, без второго начисления); повтор короткой работы → `202 {reason:'already_pending'}`, накопление не удваивается; повтор работы из `batchedFrom` → тот чек, `batchedInto = seq`; тот же ключ на другого воркера → `409`; без `actionId` ключа нет — два одинаковых запроса дают две работы | `POST /work` → раздел 8.11 приёмки |
 | Soft delete адаптеров | ✅ `DELETE /adapter/:id` ставит `deleted_at`; физического удаления нет, история роялти цела, новые работы → 409 | `GET /adapters` → `deleted_at`; чек несёт `adapterDeletedAt` |
-| Реальный LLM-инференс | ⚠️ **механика работает, сеть не постоянна**: на замере 29.10 14:41 — `active_workers: 1`, `llm_mode: worker` (воркер `0xe56c…`, `qwen2.5-coder:1.5b`, 4343 опроса). **На замере 10.11 16:1x — `active_workers: 1`, `llm_mode: worker`, ПК владельца `0x3b7928c8…`; `POST /inference` вернул `source: live_llm`, `provider: home_worker`, «Париж», `promptHashVerified: true`, `emulated: false`, чек `seq 794`** (§Б.61). Окно жизни воркера — 60 с, поэтому «сейчас 1» не значит «сеть». Это по-прежнему **один узел, включаемый руками** | `GET /worker/status`, `GET /health` → `llm_mode`. Сквозной путь доказан 28.10 (телефон → VPS → дом → Ollama) и повторён 10.11 с домашнего ПК |
+| Реальный LLM-инференс | ✅ **замкнутый цикл доказан живьём 03.12.2026** (§Б.121): задача из PWA `wt_2a3d6e2a…` → воркер `0x3b79…` → Ollama `qwen2.5-coder:1.5b` (`197` ток.) → ответ в интерфейс → чек `809` (`ed25519`, `POST /receipt/verify` → `signatureValid: true`); путь задачи — `dispatchedVia: 'ws'`, не DataChannel. ⚠️ **сеть не постоянна**: на замере 29.10 14:41 — `active_workers: 1`, `llm_mode: worker` (воркер `0xe56c…`, `qwen2.5-coder:1.5b`, 4343 опроса). **На замере 10.11 16:1x — `active_workers: 1`, `llm_mode: worker`, ПК владельца `0x3b7928c8…`; `POST /inference` вернул `source: live_llm`, `provider: home_worker`, «Париж», `promptHashVerified: true`, `emulated: false`, чек `seq 794`** (§Б.61). Окно жизни воркера — 60 с, поэтому «сейчас 1» не значит «сеть». Это по-прежнему **один узел, включаемый руками** | `GET /worker/status`, `GET /health` → `llm_mode`. Сквозной путь доказан 28.10 (телефон → VPS → дом → Ollama) и повторён 10.11 с домашнего ПК |
 | **Внутренняя утилизация токена (`TAR_UTILITY`)** | ✅ **в коде с 2.17.0**: `paymentMode: TAR_UTILITY` в `POST /work` и `/inference` списывает **2%**, поровну в burn и казну. Ставка берётся из `TAR_UTILITY_BURN_RATE: 0.01` + `TAR_UTILITY_TREASURY_RATE: 0.01` (`config.js:130-131`), единственное место применения — `economics.js:115-116`. **Мёртвая константа «ставка в bps» УДАЛЕНА в 2.22.7** — она объявлялась с 2.17.0 и не читалась нигде; `grep` по всему коду → **0** (тест 54.9) | `economics.js:115-116`; приёмка 43.14 + 54.9/54.10. **[срез 03.11]** `totalUtilizedTar: 1.2e-05`, `totalUtilizedCount: 3` — механизм сработал трижды |
 | **Подпись `POST /work`** | ✅ **в коде с 2.17.15**: Ed25519 над `TARNET_WORK_SUBMIT:<address>:<tokens>:<tier>:<actionId>:<ts>`; без подписи — `403 HANDSHAKE_REQUIRED`. **Это НЕ JCS (RFC 8785):** `grep -c 'canonicalize\|JCS\|8785'` по коду → **0**, канонизации JSON нет, подпись считается над позиционной склейкой через `:` | `server.js:4984-5025` |
 | **Входящий WS воркера (`/p2p/worker`)** | ✅ **в коде с 2.17.0**: `ws-inbound.js` — Ed25519-хендшейк с nonce (`AUTH_PREFIX = TARNET_WS_AUTH`), TOFU по адресу (`ADDRESS_KEY_MISMATCH` при подмене ключа). Воркер держит **исходящее** соединение и получает задачу кадром `TASK`, фолбэк на `/worker/poll` сохранён | `ws-inbound.js`; `worker-demo.js:671` (`new WebSocket`); `GET /worker/ws`. Портов воркер не открывает → `registry.total: 0` остаётся верным |
@@ -6147,6 +6147,44 @@ PWA получила два текста: `CLOUD_REASONING_ONLY` («модель
 делает его видимым и обходимым, а не отменяет. `gemma-4-*:free` в тот же прогон отдавали
 `429 rate-limited`, `qwen3-8b:free` и `llama-3.3:free` — `404`/`unavailable for free`, то есть
 список free-моделей OpenRouter меняется и дефолт придётся пересматривать.
+
+### Б.121. 03.12.2026 — цикл замкнулся на живом прогоне: ответ из браузера, чек `809`, транспорт `ws`
+
+**Что произошло.** Владелец отправил задачу из PWA на `tarnet.online`; задача дошла до
+воркера на его ПК, `qwen2.5-coder:1.5b` ответил через Ollama, ответ вернулся в интерфейс,
+и по нему выписан чек `seq 809`. Кода в этом релизе нет — это первый прогон, в котором
+сошлись `2.29.30` (подпись `/inference`), `2.29.31` (отказ подписи снимает плательщика) и
+`2.29.32` (reasoning-модель не выдаёт пустоту за «нет ключа»).
+
+**Доказательства — запросы, а не пересказ (03.12.2026, ~16:37 UTC).**
+- `GET /receipts/0x3b79…` → `seq 809`, `cwu 219`, `tier base`, `feeRewardTar 0.000002`,
+  `blockRewardTar 5.759917`, `rewardTar 5.759919`, `cumulativeTotal 26.448241`,
+  `signatureAlg ed25519`, `demo false`; `batchedFrom` — три `actionId`.
+- `POST /receipt/verify` по этому чеку → `signatureValid: true`, `cumulativeValid: true`,
+  `expectedCumulative = claimedCumulative = 26.448241`.
+- `/ledger?limit=3` → `payout 5.759919` и `spend 0.000002` с общим `actionId 4f11000c…`;
+  перед ними `faucet 0.01` на клиентский `0x6e408c95…`.
+- БД прода, `worker_tasks`: `wt_2a3d6e2a6b64e11be6f53b6c` — `done`, `dispatchedVia 'ws'`,
+  `tokensGenerated 197`, `source ollama`, 16:36:45 → 16:37:04 UTC.
+- `/p2p/status`: `bridge.worker_addresses ["0x3b79…"]`, `tasks.channels 1`, `connections 2`.
+
+**Чем это НЕ является — и почему раздел именно об этом.** Транспорт задачи — `ws`, а не
+DataChannel: `dispatchedVia` это поле строки `worker_tasks`, и в нём стоит `ws`;
+`grantTaskId` у чека `NULL`, то есть `TaskGrant` не выписывался и шёл HTTP-путь с клиентской
+подписью. Плашка «P2P: узел 2 · воркер: 1» в UI читает наличие воркера в бридже, а не путь
+этой задачи. Поэтому прогон закрывает **замкнутый цикл продукта** и **не** закрывает пункты
+4–5 чеклиста этапа 10: `app.js` не вызывает `window.TarNetWebRTC`, серверного пути доставки
+по `datachannel` нет (`grep` по `server.js`/`p2p-bridge.js` пуст).
+
+**Расхождение, которое легко принять за ошибку.** Лог воркера и строка задачи считают разные
+величины: в логе — полный обмен (`187 ток. / 14684 мс` для `wt_f7aabf…`), в `tokensGenerated` —
+только сгенерированные (`133`). Деньги считаются по строке задачи и чеку; сверять надо с БД,
+а не с логом.
+
+**Чего это не доказывает.** WebRTC в браузере; автозапуск после ребута (воркера поднимали
+руками, `check-autostart.js` не звался); второго оператора; платящего спроса — `5.759919 TAR`
+это block-эмиссия при fee `0.000002`, и после этого чека доля эмиссии выросла с `95.95%`
+до `96.08%`.
 
 ### Б.119. 03.12.2026 — любой отказ подписи снимает плательщика; смена SW перезапускает вкладку (`2.29.31`)
 
