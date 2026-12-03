@@ -1,4 +1,4 @@
-# TarNet / Synapse — dPoUW backend (`2.29.32`)
+# TarNet / Synapse — dPoUW backend (`2.29.33`)
 
 Демонстрационный стенд экономики **Deterministic Proof-of-Useful-Work**.
 Каждая подтверждённая единица работы даёт точное, заранее вычислимое

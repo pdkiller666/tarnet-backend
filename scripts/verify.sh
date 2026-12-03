@@ -719,6 +719,19 @@ else
   skip "WebRTC живьём" "TARNET_SLOW_TESTS=1 — прогон поднимает мост ~20 с"
 fi
 
+# ---------- 3.15 graceful shutdown по SIGTERM (2.29.33) ----------
+# ПОЧЕМУ ЗДЕСЬ, А НЕ В НАБОРАХ. Дефект 03.12.2026 стоил 90 с простоя на каждом
+# рестарте: `server.close()` не вызывал callback, пока был открыт upgraded
+# WebSocket, и systemd добивал процесс SIGKILL (`stop-sigterm timed out`).
+# Проверка поднимает сервер и шлёт SIGTERM с открытым сокетом, которого нет в
+# `workers` — тот самый невидимый держатель event loop. 8 с бюджета: штатный
+# выход укладывается в десятки миллисекунд, реальное зависание не пролезет.
+if node scripts/check-shutdown.js >/tmp/tarnet-shutdown.out 2>&1; then
+  ok "graceful shutdown" "$(grep -a 'Итого:' /tmp/tarnet-shutdown.out | tail -1 | sed 's/.*Итого: *//')"
+else
+  no "graceful shutdown" "SIGTERM не завершает процесс/код ≠ 0 — детали /tmp/tarnet-shutdown.out"
+fi
+
 # ---------- 3.x внешние проверки: повтор, а не один выстрел ----------
 # ПОЧЕМУ ПОВТОР. 24.11 замер: `tarnet.online` в 3 из 20 запросов с gateway
 # резолвился в старый парковочный `95.163.244.138` (TTL 86400), хотя все 16

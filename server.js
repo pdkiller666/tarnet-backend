@@ -12172,13 +12172,61 @@ app.use((err, req, res, _next) => {
   res.status(500).json({ error: 'Internal server error', details: err.message });
 });
 
-function shutdown() {
-  if (server) server.close(() => { db.close(); process.exit(0); });
-  else { db.close(); process.exit(0); }
+/* ===== Остановка по SIGTERM/SIGINT (2.29.33) =====
+ *
+ * ПОЧЕМУ ЭТО НЕ КОСМЕТИКА. До этой правки деплой стоил 90 секунд простоя.
+ * systemd слал SIGTERM, `server.close()` ждал закрытия ВСЕХ соединений, а
+ * живой воркер держал WebSocket открытым — колбэк не вызывался никогда.
+ * Через `TimeoutStopUSec=90s` systemd добивал процесс SIGKILL'ом
+ * (`stop-sigterm timed out. Killing`, `status=9/KILL`, 03.12.2026 16:49:40).
+ * Цена — не только полторы минуты: SQLite не закрывалась штатно, а воркер
+ * видел обрыв сокета вместо закрытия канала.
+ *
+ * ПОРЯДОК ВАЖЕН. Сначала рвём WS-воркеров (`wsInbound.stop()`), потом
+ * закрываем HTTP. Наоборот — `server.close()` снова ждёт вечный сокет.
+ * `closeIdleConnections()` снимает keep-alive сразу, `closeAllConnections()`
+ * через 2 с добивает тех, кто не отпустил (медленный клиент, висящий
+ * запрос). Жёсткий выход на 5 с — страховка от ресурса, о котором мы ещё
+ * не знаем: процесс, гарантированно умирающий за 5 с, лучше процесса,
+ * которого systemd убивает за 90.
+ */
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const t0 = Date.now();
+  const sig = signal || 'shutdown';
+  console.log(`[shutdown] ${sig}: закрываю WS и HTTP`);
+
+  /* process.exit, а не «пусть event loop опустеет»: у нас есть таймеры и
+   * сокеты, о которых нельзя утверждать, что они unref'нуты все. Явный
+   * выход делает поведение предсказуемым. */
+  const finish = (why) => {
+    try { db.close(); } catch (_e) { /* уже закрыта */ }
+    console.log(`[shutdown] выход (${why}) за ${Date.now() - t0} мс`);
+    process.exit(0);
+  };
+
+  /* WS первым: это и есть тот самый сокет, из-за которого close() не
+   * завершался. stop() терминирует клиентов и закрывает wss. */
+  try { wsInbound.stop(); } catch (e) { console.log(`[shutdown] ws stop: ${e.message}`); }
+
+  if (!server) return finish('сервер не поднят');
+
+  server.close(() => finish('соединения закрыты'));
+  try { if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections(); } catch (_e) { /* старый Node */ }
+  const force = setTimeout(() => {
+    try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch (_e) { /* старый Node */ }
+  }, 2000);
+  if (force.unref) force.unref();
+  const hard = setTimeout(() => finish('по таймауту 5 с'), 5000);
+  if (hard.unref) hard.unref();
 }
 if (require.main === module) {
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  /* Обёртки, а не прямая ссылка: слушатель сигнала аргументов не получает,
+   * и `shutdown` в логе печатал бы «undefined». */
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   /* ===== Последний рубеж =====
    * Стенд держит экономику в одном процессе: если он падает, /health и

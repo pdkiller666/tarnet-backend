@@ -76,6 +76,19 @@ class WsInbound {
 
     this.wss = null;
     this.workers = new Map(); // address -> { ws, meta, inflight:Set, lastPong }
+    /* ВСЕ открытые сокеты, а не только аутентифицированные.
+     *
+     * ПОЧЕМУ ОТДЕЛЬНО ОТ `workers`. `workers` индексируется по адресу
+     * воркера и заполняется только ПОСЛЕ успешного handshake. Сокет,
+     * который ещё не подписался (или вообще не собирается), там не
+     * появляется — а HTTP-сервер считает его живым соединением до самого
+     * закрытия. Именно такой сокет держал `server.close()` вечно: callback
+     * не вызывался, systemd через TimeoutStopUSec=90s добивал процесс
+     * SIGKILL'ом (03.12.2026, stop-sigterm timed out).
+     *
+     * stop() обязан рвать ВСЕ upgraded-сокеты, иначе «мы закрыли WS» —
+     * неправда ровно для тех соединений, которые не успели стать воркерами. */
+    this.sockets = new Set(); // все открытые ws этого сервера
     this.stats = {
       connections: 0,
       authenticated: 0,
@@ -116,6 +129,13 @@ class WsInbound {
       try { w.ws.terminate(); } catch (_e) { /* уже мёртв */ }
       this.workers.delete(addr);
     }
+    /* Добиваем и те сокеты, что не стали воркерами: незавершённый
+     * handshake, молчащий клиент, чужой upgrade. Без этого цикла `workers`
+     * пуст, а соединения живы, и server.close() не завершается. */
+    for (const ws of this.sockets) {
+      this._safeTerminate(ws);
+    }
+    this.sockets.clear();
     if (this.wss) {
       const wss = this.wss;
       this.wss = null;
@@ -233,6 +253,11 @@ class WsInbound {
 
   _onConnection(ws, req) {
     this.stats.connections++;
+    /* Учитываем сокет СРАЗУ, до всякой аутентификации: с этого момента
+     * HTTP-сервер держит соединение открытым, и только stop() может его
+     * снять. Ошибка в handshake не должна оставлять «невидимый» сокет. */
+    this.sockets.add(ws);
+    ws.on('close', () => { this.sockets.delete(ws); });
     const nonce = crypto.randomBytes(32).toString('hex');
     ws._wsAuth = { nonce, authenticated: false, address: null, timer: null };
 
