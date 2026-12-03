@@ -1976,6 +1976,7 @@ async function sendPrompt(prompt, opts = {}) {
      * сервер отвечает 401 на любой названный адрес, а без адреса воркера
      * подпись не сойдётся с тем, кого сервер выберет сам. */
     let noWallet = false;
+    let signFailure = null;
     if (IDENTITY?.privKey) {
       const signed = await signInference({
         clientAddress: body.clientAddress,
@@ -1991,11 +1992,30 @@ async function sendPrompt(prompt, opts = {}) {
          * гасит nonce атомарно. Без этих полей — SIGNATURE_FIELDS_MISSING. */
         body.nonce = signed.nonce;
         body.timestamp = signed.timestamp;
-      } else if (signed.error === 'NO_WORKER') {
-        /* Воркеров не знаем — адрес не называем и подпись не шлём. Сервер
-         * сам ответит 503 no_workers, и человек увидит причину, а не 401. */
+      } else {
+        /* ЛЮБАЯ неудача подписи, а не только NO_WORKER.
+         *
+         * Здесь стояло `else if (signed.error === 'NO_WORKER')`, и остальные
+         * коды — NO_WEBCRYPTO (нет WebCrypto), NO_CLIENT_ADDRESS, исключение
+         * из `sign()` — оставляли clientAddress в теле БЕЗ подписи. Сервер
+         * честно отвечал на это ровно тем 401 CLIENT_SIGNATURE_REQUIRED,
+         * который релиз и должен был убрать: «адрес назван — платить чужими
+         * деньгами нельзя». То есть гейт сервера был прав, а клиент уходил в
+         * него мимо обработанной ветки.
+         *
+         * Правило то же, что у ветки «ключа нет»: назвать плательщика без
+         * подписи нельзя. Снимаем адрес и отдаём выбор серверу — он создаст
+         * одноразовый кошелёк под этот вызов. Воркеров нет — сервер ответит
+         * 503 no_workers, и человек увидит причину, а не 401. */
+        signFailure = signed.error || 'SIGN_FAILED';
         delete body.clientAddress;
+        delete body.client_signature;
+        delete body.workerAddress;
+        delete body.nonce;
+        delete body.timestamp;
         noWallet = true;
+        console.warn('подпись /inference не собралась:', signFailure,
+          '— запрос уйдёт без плательщика');
       }
     } else {
       /* Ключа нет (Safari < 17, IndexedDB отказала). Назвать адрес без
@@ -4117,6 +4137,27 @@ syncP2P();
         /* Офлайн-режим отключается, но чат работает: молча терять причину
          * нельзя, поэтому пишем в консоль. */
         console.warn('service worker не зарегистрирован:', e.message);
+      });
+
+      /* ПЕРЕЗАПУСК ПРИ СМЕНЕ ОБОЛОЧКИ.
+       *
+       * SW ставится с `skipWaiting` + `clients.claim`, но уже загруженный
+       * документ не перезапускается сам: в памяти остаётся СТАРЫЙ app.js, а
+       * новый лежит в кэше. Именно так 2.29.30 «была выложена» — `curl`
+       * отдавал новый файл, sha256 совпадал, — а браузер продолжал слать
+       * `/inference` без подписи и получать 401 CLIENT_SIGNATURE_REQUIRED.
+       * Выглядело это как «фикс не внедрён», хотя он был в файле.
+       *
+       * Перезапускаем ОДИН раз и только если контроллер уже был: на самой
+       * первой установке `clients.claim` тоже шлёт controllerchange, и
+       * перезагрузка там была бы лишней. Флаг закрывает цикл, если браузер
+       * пришлёт событие повторно. */
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let reloadedForShell = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || reloadedForShell) return;
+        reloadedForShell = true;
+        window.location.reload();
       });
     });
   }

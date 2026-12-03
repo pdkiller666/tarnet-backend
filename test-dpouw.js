@@ -13356,6 +13356,54 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       ctrl70.status === 400 && ctrl70.body?.code !== 'UNKNOWN_WORKER',
       { status: ctrl70.status, code: ctrl70.body?.code, error: ctrl70.body?.error });
 
+    /* ---------- 70.15 любая неудача подписи снимает плательщика ----------
+     * Дефект 30.11.2026 (прод 2.29.30). В `sendPrompt` стояло
+     * `else if (signed.error === 'NO_WORKER')`, и все ОСТАЛЬНЫЕ коды —
+     * `NO_WEBCRYPTO`, `NO_CLIENT_ADDRESS`, исключение из `sign()` —
+     * оставляли `clientAddress` в теле без подписи. Сервер честно отвечал
+     * `401 CLIENT_SIGNATURE_REQUIRED`: «адрес назван — платить чужими
+     * деньгами нельзя». Фикс подписи был в файле, а запрос всё равно уходил
+     * в 401 мимо обработанной ветки.
+     *
+     * Проверяем исходник с диска: ветка обязана быть безусловной, а снимать
+     * надо все четыре поля — оставить `client_signature` без
+     * `clientAddress` значит получить `400 client_signature requires
+     * clientAddress`, то есть обменять один отказ на другой. */
+    /* Имя с суффиксом Disk: `appSrc70` выше — HTTP-ответ, а сверять новый
+     * код по нему нельзя, пока прод не раскатан. Диск — источник для
+     * исходника, тот же довод, что у `srvSrc70`. */
+    const appSrc70Disk = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    /* Область берём от `let noWallet` до замера времени: она накрывает обе
+     * ветки (подпись есть / ключа нет) и не тянет за собой остальной
+     * `sendPrompt`. Внутри — только код отказа, без комментария выше. */
+    const signBlock70 = (appSrc70Disk.match(/let noWallet = false;[\s\S]*?const t0 = performance\.now\(\);/)
+      || [''])[0];
+    const failBranch70 = (signBlock70.match(/signFailure[\s\S]{0,500}?console\.warn/) || [''])[0];
+    ok('70.15a ветка NO_WORKER заменена безусловной обработкой отказа',
+      !/\} else if \(signed\.error === 'NO_WORKER'\) \{/.test(appSrc70Disk),
+      'условной ветки нет');
+    ok('70.15b любая неудача подписи снимает clientAddress',
+      /delete body\.clientAddress;/.test(failBranch70),
+      'clientAddress снимается');
+    ok('70.15c вместе с адресом снимаются подпись, воркер и nonce',
+      ['client_signature', 'workerAddress', 'nonce', 'timestamp']
+        .every((f) => new RegExp(`delete body\\.${f};`).test(failBranch70)),
+      'все четыре поля');
+
+    /* ---------- 70.16 смена оболочки перезапускает вкладку ----------
+     * SW ставится с `skipWaiting` и `clients.claim`, но уже открытый документ
+     * не перезапускается сам: в памяти остаётся старый `app.js`. Именно так
+     * 2.29.30 была выложена (curl и sha256 подтверждали новый файл), а
+     * браузер продолжал слать запросы без подписи — «фикс не внедрён».
+     * Без перезапуска по `controllerchange` любой будущий фикс доедет до
+     * диска и не доедет до человека. */
+    ok('70.16a вкладка перезапускается при смене контроллера SW',
+      /addEventListener\('controllerchange'/.test(appSrc70Disk)
+        && /window\.location\.reload\(\)/.test(appSrc70Disk),
+      'controllerchange → reload');
+    ok('70.16b перезапуск не зацикливается (флаг + только при живом контроллере)',
+      /reloadedForShell/.test(appSrc70Disk) && /hadController/.test(appSrc70Disk),
+      'hadController + флаг');
   }
 
   console.log('\n' + '─'.repeat(50));
