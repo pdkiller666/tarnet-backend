@@ -52,7 +52,11 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 
 function parseArgs(argv) {
-  const out = { docsDir: ROOT, countsDir: '/tmp', noCounts: false, json: false, fileCount: null };
+  /* Каталог счётов: явный `--counts-dir` важнее окружения, иначе берём
+     `TARNET_VERIFY_DIR`, который выставляет `verify.sh`, и только потом `/tmp`.
+     Порядок важен для обратной совместимости: внешние вызовы с явным флагом
+     работают как раньше, а гейт больше не зависит от общего `/tmp`. */
+  const out = { docsDir: ROOT, countsDir: process.env.TARNET_VERIFY_DIR || '/tmp', noCounts: false, json: false, fileCount: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--docs-dir') out.docsDir = path.resolve(String(argv[++i] || ''));
@@ -331,6 +335,7 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
     console.log('check-doc-numbers.js [--docs-dir DIR] [--counts-dir DIR] [--file-count N] [--no-counts] [--json]');
+    console.log('  по умолчанию счёты читаются из $TARNET_VERIFY_DIR, иначе /tmp');
     return 0;
   }
 

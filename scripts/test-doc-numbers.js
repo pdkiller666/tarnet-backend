@@ -385,6 +385,77 @@ check('sha256 в PROJECT-MAP неверный → exit 1, назван PROJECT-M
   fs.rmSync(counts, { recursive: true, force: true });
 }
 
+/* 24. ДВА ПАРАЛЛЕЛЬНЫХ ПРОГОНА НЕ ВИДЯТ ФАЙЛОВ ДРУГ ДРУГА (2.29.34).
+ *     Именно этот дефект случился 03.12.2026: ручной `verify.sh` и гейт
+ *     `deploy.sh` писали в одни `/tmp/tarnet-verify-<tag>` файлы, и разбор
+ *     читал счёт чужого прогона. Здесь проверяется МЕХАНИЗМ, а не текст:
+ *     два разбора запускаются ОДНОВРЕМЕННО, у каждого свой `TARNET_VERIFY_DIR`
+ *     (флаг `--counts-dir` НЕ передаётся — путь обязан прийти из окружения),
+ *     у одного документы верные, у другого счёт набора испорчен. Если каталог
+ *     общий, испорченный счёт попадёт и в «верный» прогон; при разных —
+ *     вердикты независимы.
+ *
+ *     Запуск через `sh -c '... & ... & wait'` — синхронный снаружи, реально
+ *     параллельный внутри: два `execFileSync` по очереди дали бы ложное
+ *     зелёное, потому что гонка требует одновременности. */
+{
+  const good = sandbox({});
+  const bad = sandbox({});
+  /* Портим ОДИН счёт во втором наборе: итог перестаёт сходиться с документом. */
+  fs.writeFileSync(path.join(bad.counts, 'tarnet-verify-dpouw.count'), '1300');
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-par-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-par-b-'));
+  const outA = path.join(dirA, 'out');
+  const outB = path.join(dirB, 'out');
+  const rcA = path.join(dirA, 'rc');
+  const rcB = path.join(dirB, 'rc');
+  const envBase = { ...process.env, TARNET_SKIP_TESTS: '0' };
+  const cmd = (env, docs, out, rc) =>
+    `TARNET_VERIFY_DIR='${env}' ${JSON.stringify(process.execPath)} ${JSON.stringify(CHECKER)} ` +
+    `--docs-dir ${JSON.stringify(docs)} --file-count ${FACT_FILES} >${JSON.stringify(out)} 2>&1; echo $? >${JSON.stringify(rc)}`;
+  try {
+    execFileSync('/bin/sh', ['-c', `${cmd(good.counts, good.dir, outA, rcA)} & ${cmd(bad.counts, bad.dir, outB, rcB)} & wait`],
+      { encoding: 'utf8', env: envBase });
+    const gotA = Number(fs.readFileSync(rcA, 'utf8').trim());
+    const gotB = Number(fs.readFileSync(rcB, 'utf8').trim());
+    const textA = fs.readFileSync(outA, 'utf8');
+    const textB = fs.readFileSync(outB, 'utf8');
+    const aClean = gotA === 0 && !/^NO\t/m.test(textA);
+    const bNames = gotB === 1 && /1300/.test(textB);
+    if (aClean && bNames) {
+      ok('параллельные прогоны с разными TARNET_VERIFY_DIR изолированы', 'A=0 без NO, B=1 с 1300');
+    } else {
+      no('параллельные прогоны с разными TARNET_VERIFY_DIR изолированы',
+        `A=${gotA} (ждали 0 и ни одного NO), B=${gotB} (ждали 1 и 1300)\n` +
+        `       A: ${textA.split('\n').filter(Boolean).slice(0, 4).join(' | ')}\n` +
+        `       B: ${textB.split('\n').filter(Boolean).slice(0, 4).join(' | ')}`);
+    }
+  } finally {
+    for (const p of [good.dir, good.counts, bad.dir, bad.counts, dirA, dirB]) fs.rmSync(p, { recursive: true, force: true });
+  }
+}
+
+/* 25. `verify.sh` больше не пишет артефакты в общий `/tmp` (статический страж).
+ *     Динамический тест выше держит механизм разбора, но сам гейт может
+ *     откатиться к общим путям — тест разбора этого не увидит, потому что
+ *     запускает checker напрямую. Поэтому здесь проверяется исходник:
+ *     каталог артефактов берётся только из `TARNET_VERIFY_DIR`/`mktemp`, а
+ *     пути `log`/`rc`/`count` строятся от `$VERIFY_DIR`. */
+{
+  const src = fs.readFileSync(path.join(ROOT, 'scripts', 'verify.sh'), 'utf8');
+  const problems = [];
+  if (!/TARNET_VERIFY_DIR:-\}\]/.test(src) && !/TARNET_VERIFY_DIR:-/.test(src)) {
+    problems.push('нет выбора каталога из TARNET_VERIFY_DIR');
+  }
+  if (!/mktemp -d/.test(src)) problems.push('нет mktemp -d для каталога артефактов');
+  if (/local log="\/tmp\//.test(src)) problems.push('run_suite снова пишет лог в /tmp');
+  if (!/local log="\$VERIFY_DIR\//.test(src)) problems.push('лог набора не в $VERIFY_DIR');
+  if (!/DOCNUM_LOG="\$VERIFY_DIR\//.test(src)) problems.push('лог doc-numbers не в $VERIFY_DIR');
+  if (!/--counts-dir "\$VERIFY_DIR"/.test(src)) problems.push('check-doc-numbers зовётся без --counts-dir $VERIFY_DIR');
+  if (problems.length === 0) ok('verify.sh: артефакты только в $VERIFY_DIR', 'нет общих путей /tmp/tarnet-verify-*');
+  else no('verify.sh: артефакты только в $VERIFY_DIR', problems.join('; '));
+}
+
 console.log('──────────────────────────────────────────────────');
 console.log(`Итого: ${pass} ✅   ${fail} ❌`);
 console.log('──────────────────────────────────────────────────');

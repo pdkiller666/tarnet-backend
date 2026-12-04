@@ -48,6 +48,31 @@ PUBLIC_URL="${TARNET_PUBLIC_URL:-https://tarnet.online}"
 SSH_OPTS=(-i "$SSH_KEY" -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
 FAIL=0
 
+# ---------- каталог артефактов прогона ----------
+# ПОЧЕМУ УНИКАЛЬНЫЙ КАТАЛОГ, А НЕ `/tmp/tarnet-verify-<tag>`. 03.12.2026 два
+# прогона (ручной и гейт `deploy.sh`, или две сессии агента в одном checkout)
+# писали в одни и те же `.log`/`.rc`/`.count`. `check-doc-numbers.js` читал счёт
+# от чужого прогона, а итог показывал `❌ версия прода 2.29.32` из-за гонки с
+# бампом `package.json`; какой результат настоящий, стало видно только после
+# завершения обоих. Один прогон — один каталог, поэтому чужие файлы физически
+# недостижимы.
+#
+# `TARNET_VERIFY_DIR` можно задать снаружи (deploy.sh или человеку нужно знать
+# путь заранее); без неё `mktemp -d` даёт каталог, привязанный к процессу.
+if [ -n "${TARNET_VERIFY_DIR:-}" ]; then
+  VERIFY_DIR="$TARNET_VERIFY_DIR"
+  mkdir -p "$VERIFY_DIR" || { echo "не создал TARNET_VERIFY_DIR=$VERIFY_DIR"; exit 2; }
+else
+  VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tarnet-verify-XXXXXX") \
+    || { echo "mktemp не создал каталог артефактов"; exit 2; }
+fi
+# Дочерние процессы (в том числе `check-doc-numbers.js`) видят тот же каталог,
+# поэтому путь разбора у теста и у гейта остаётся одним.
+export TARNET_VERIFY_DIR="$VERIFY_DIR"
+# Путь печатается на ЛЮБОМ выходе, включая ранний отказ SSH: иначе логи
+# остались бы в случайном каталоге, который человек не найдёт.
+trap 'printf "\033[36mартефакты:\033[0m %s\n\n" "$VERIFY_DIR"' EXIT
+
 ok() { printf '  \033[32m✅\033[0m %-26s %s\n' "$1" "$2"; }
 no() { printf '  \033[31m❌\033[0m %-26s %s\n' "$1" "$2"; FAIL=$((FAIL+1)); }
 # Пропуск — это НЕ успех и НЕ отказ. Печатается всегда, чтобы «зелено»
@@ -68,7 +93,7 @@ skip() { printf '  \033[33m⏭\033[0m  %-26s %s\n' "$1" "$2"; }
 # красное, а не вечное ожидание.
 run_suite() {
   local label="$1" timeout="$2" cmd="$3" tag="$4"
-  local log="/tmp/tarnet-verify-${tag}.log" rcfile="/tmp/tarnet-verify-${tag}.rc"
+  local log="$VERIFY_DIR/tarnet-verify-${tag}.log" rcfile="$VERIFY_DIR/tarnet-verify-${tag}.rc"
   rm -f "$rcfile"
   setsid nohup sh -c "$cmd >'$log' 2>&1; echo \$? >'$rcfile'" >/dev/null 2>&1 &
   local waited=0
@@ -92,15 +117,15 @@ run_suite() {
   # ЗАЧЕМ ФАЙЛ, А НЕ ПЕРЕМЕННАЯ. `verify_tests` запускает наборы ДО шага 3.11, но
   # зовётся из `verify.sh` в другой строке, и передать счёт наверх можно было
   # только глобалом, живущим между функциями. Файл оставляет след в одном месте
-  # (`/tmp/tarnet-verify-<tag>.count`), который читает И гейт, И тест гейта —
+  # (`$VERIFY_DIR/tarnet-verify-<tag>.count`), который читает И гейт, И тест гейта —
   # один путь на обе стороны, как требует правило «разные пути разбора у теста
   # и прода — это отсутствие теста». Пишется только при реальном счёте: при
   # SKIP или падении файла нет, и шаг 3.11 честно говорит «не проверено»,
   # а не «0 = 0».
   if [ -n "$passes" ] && [ "${passes:-0}" -gt 0 ] 2>/dev/null; then
-    printf '%s' "$passes" > "/tmp/tarnet-verify-${tag}.count" 2>/dev/null
+    printf '%s' "$passes" > "$VERIFY_DIR/tarnet-verify-${tag}.count" 2>/dev/null
   else
-    rm -f "/tmp/tarnet-verify-${tag}.count" 2>/dev/null
+    rm -f "$VERIFY_DIR/tarnet-verify-${tag}.count" 2>/dev/null
   fi
   # Пропуск внутри набора = дыра в покрытии, а не зелёный вердикт (2.29.8).
   #
@@ -147,7 +172,7 @@ check_multi_turn() {
   if [ "${TARNET_SKIP_TESTS:-0}" = "1" ]; then
     return
   fi
-  local log="/tmp/tarnet-verify-multiturn.log" rcfile="/tmp/tarnet-verify-multiturn.rc"
+  local log="$VERIFY_DIR/tarnet-verify-multiturn.log" rcfile="$VERIFY_DIR/tarnet-verify-multiturn.rc"
   rm -f "$rcfile"
   setsid nohup sh -c "node scripts/check-multi-turn.js >'$log' 2>&1; echo \$? >'$rcfile'" >/dev/null 2>&1 &
   local waited=0
@@ -565,11 +590,11 @@ fi
 # к нему не исполнялись ни разу за релиз — ровно та дыра «тест есть, а гейт
 # его не гоняет», которую 2.29.15 и закрывает.
 #
-# Счёт не пишется в `/tmp/tarnet-verify-<tag>.count`: этот набор проверяет
+# Счёт не пишется в `$VERIFY_DIR/tarnet-verify-<tag>.count`: этот набор проверяет
 # РАЗБОР, а не поведение сервиса, и его число не входит в документированный
 # итог. Попади оно туда — пришлось бы переписывать «десять наборов» в четырёх
 # документах ради счётчика, который к ним не относится.
-DOCNUM_LOG=/tmp/tarnet-verify-docnumbers.log
+DOCNUM_LOG="$VERIFY_DIR/tarnet-verify-docnumbers.log"
 if node scripts/test-doc-numbers.js >"$DOCNUM_LOG" 2>&1; then
   ok "тесты проверки документов" "$(grep -a 'Итого:' "$DOCNUM_LOG" | tail -1 | sed 's/.*Итого: *//')"
 else
@@ -613,15 +638,15 @@ fi
 #     `1247` от 08.11 — правда о 08.11, и требовать её переписать значило бы
 #     требовать переписать историю.
 #
-# Счёт наборов читается из `/tmp/tarnet-verify-<tag>.count`, которые пишет
-# `run_suite`. Если прогона не было или набор ушёл в SKIP — файла нет, и строка
-# печатается как «не проверено», а не как «совпало». `TARNET_SKIP_TESTS=1`
+# Счёт наборов читается из `$VERIFY_DIR/tarnet-verify-<tag>.count`, которые пишет
+# `run_suite`. Каталог уникален для прогона (`TARNET_VERIFY_DIR` или `mktemp -d`),
+# поэтому два одновременных прогона не видят чужих счётов.
 # даёт то же честное «не проверено», а не зелёный вердикт по несчитанным числам.
 # `--file-count` — тот же счёт файлов, которым шаг 3 сверял байты (`TOTAL`).
 # Передаётся ИМЕННО он, а не пересчёт из `git ls-files`: второй счёт разошёлся
 # бы с первым на подмодулях/симлинках, и гейт сверял бы документ не с тем
 # числом, которое сам же напечатал строкой выше.
-DOC_OUT=$(TARNET_SKIP_TESTS="${TARNET_SKIP_TESTS:-0}" node scripts/check-doc-numbers.js --file-count "$TOTAL" 2>&1)
+DOC_OUT=$(TARNET_SKIP_TESTS="${TARNET_SKIP_TESTS:-0}" node scripts/check-doc-numbers.js --counts-dir "$VERIFY_DIR" --file-count "$TOTAL" 2>&1)
 DOC_RC=$?
 if [ -z "$DOC_OUT" ]; then
   no "числа в документах" "проверка не отдала вывода (exit $DOC_RC) — смотри scripts/check-doc-numbers.js"
@@ -709,11 +734,11 @@ fi
 
 # Живой прототип воркер↔клиент — только по явному запросу релизного прогона.
 if [ "${TARNET_SLOW_TESTS:-0}" = "1" ]; then
-  if node scripts/webrtc-test.js >/tmp/tarnet-webrtc.out 2>&1; then
-    ok "WebRTC живьём" "$(grep -c '✅' /tmp/tarnet-webrtc.out)/5, DataChannel открыт"
+  if node scripts/webrtc-test.js >"$VERIFY_DIR/tarnet-webrtc.out" 2>&1; then
+    ok "WebRTC живьём" "$(grep -c '✅' "$VERIFY_DIR/tarnet-webrtc.out")/5, DataChannel открыт"
   else
     WR_RC=$?
-    no "WebRTC живьём" "rc $WR_RC — детали /tmp/tarnet-webrtc.out"
+    no "WebRTC живьём" "rc $WR_RC — детали $VERIFY_DIR/tarnet-webrtc.out"
   fi
 else
   skip "WebRTC живьём" "TARNET_SLOW_TESTS=1 — прогон поднимает мост ~20 с"
@@ -726,10 +751,10 @@ fi
 # Проверка поднимает сервер и шлёт SIGTERM с открытым сокетом, которого нет в
 # `workers` — тот самый невидимый держатель event loop. 8 с бюджета: штатный
 # выход укладывается в десятки миллисекунд, реальное зависание не пролезет.
-if node scripts/check-shutdown.js >/tmp/tarnet-shutdown.out 2>&1; then
-  ok "graceful shutdown" "$(grep -a 'Итого:' /tmp/tarnet-shutdown.out | tail -1 | sed 's/.*Итого: *//')"
+if node scripts/check-shutdown.js >"$VERIFY_DIR/tarnet-shutdown.out" 2>&1; then
+  ok "graceful shutdown" "$(grep -a 'Итого:' "$VERIFY_DIR/tarnet-shutdown.out" | tail -1 | sed 's/.*Итого: *//')"
 else
-  no "graceful shutdown" "SIGTERM не завершает процесс/код ≠ 0 — детали /tmp/tarnet-shutdown.out"
+  no "graceful shutdown" "SIGTERM не завершает процесс/код ≠ 0 — детали $VERIFY_DIR/tarnet-shutdown.out"
 fi
 
 # ---------- 3.x внешние проверки: повтор, а не один выстрел ----------
