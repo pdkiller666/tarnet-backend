@@ -2108,6 +2108,51 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
   ok('лендинг не грузит внешние шрифты и CDN',
     !/fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg|jsdelivr/.test(landing + consolePage));
 
+  // ---------- 8.22. /health визуализирован, но JSON не сломан ----------
+  /* `/health` — контракт мониторинга: verify.sh, watch-скрипты и воркер
+   * читают JSON по этому адресу. Страница для человека добавлена через
+   * Content Negotiation, и цена ошибки здесь — не вёрстка, а сломанный
+   * гейт. Поэтому проверяется ОБА исхода: браузер получает HTML, а любой
+   * клиент без `Accept: text/html` — прежний JSON с теми же полями. */
+  section('8.22. /health: страница для человека, JSON для машин');
+
+  const healthJson = await fetch(`${BASE}/health`);
+  const healthJsonBody = await healthJson.json();
+  ok('/health без Accept: text/html остаётся JSON',
+    healthJson.status === 200 && healthJsonBody.status === 'ok'
+      && healthJsonBody.conservation && healthJsonBody.epoch,
+    { status: healthJson.status, ct: healthJson.headers.get('content-type') });
+  ok('JSON /health не потерял buildVersion',
+    typeof healthJsonBody.buildVersion === 'string' && healthJsonBody.buildVersion.length > 0,
+    healthJsonBody.buildVersion);
+
+  const healthPage = await fetch(`${BASE}/health`, { headers: { Accept: 'text/html' } });
+  const healthHtml = await healthPage.text();
+  ok('/health с Accept: text/html отдаёт страницу',
+    healthPage.status === 200
+      && /text\/html/.test(healthPage.headers.get('content-type') || '')
+      && /<title>TarNet — статус сети<\/title>/.test(healthHtml),
+    { status: healthPage.status, ct: healthPage.headers.get('content-type') });
+  /* ?format=json — явный выход: адрес открывают из строки браузера, но хотят
+   * данные (например, чтобы скопировать ответ целиком). */
+  const healthForced = await fetch(`${BASE}/health?format=json`, { headers: { Accept: 'text/html' } });
+  ok('?format=json побеждает Accept: text/html',
+    healthForced.status === 200
+      && /application\/json/.test(healthForced.headers.get('content-type') || ''),
+    healthForced.headers.get('content-type'));
+
+  /* Страница не должна тянуть внешние шрифты/CDN по той же причине, что и
+   * лендинг: IP посетителя в чужом логе. И бренд обязан быть до заголовка. */
+  const healthBrand = healthHtml.indexOf('class="brand"');
+  const healthH1 = healthHtml.search(/<h1[\s>]/);
+  ok('страница /health в том же бренде и без внешних CDN',
+    healthBrand > 0 && healthH1 > healthBrand
+      && !/fonts\.googleapis|fonts\.gstatic|cdn\.|unpkg|jsdelivr/.test(healthHtml));
+  /* Ссылка на JSON-исходник обязана быть на странице: иначе человек, придя
+   * за статусом, не найдёт адрес данных, которые видит. */
+  ok('на странице /health есть ссылка на JSON',
+    healthHtml.includes('href="/health?format=json"'));
+
   // ---------- Инварианты сети ----------
   section('9. Глобальные инварианты');
   const summary = await api('/summary');

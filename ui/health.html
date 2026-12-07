@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TarNet — статус сети</title>
+<meta name="description" content="Живой статус сети TarNet: инвариант денег, казна, эпоха, воркеры и честные оговорки. Те же числа, что отдаёт /health.">
+<meta name="theme-color" content="#0a0e14">
+<meta name="robots" content="noindex">
+<link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+<link rel="icon" type="image/png" sizes="32x32" href="/app/favicon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/app/icon-180.png">
+<style>
+  :root {
+    --bg: #0a0e14; --panel: #11161f; --panel2: #161d29; --border: #212b3a;
+    --text: #e8eef6; --muted: #8fa1b8; --accent: #5fe0d3; --accent2: #3b82f6;
+    --ok: #3fb950; --warn: #e3b341; --danger: #f85149;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 20px 80px;
+    background: radial-gradient(1100px 600px at 15% -10%, #14202e 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.65; -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  a { color: var(--accent2); }
+
+  /* ---------- Topbar: тот же бренд, что на лендинге ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 50; margin: 0 -20px; padding: 10px 20px;
+    background: rgba(10,14,20,.74); backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    border-bottom: 1px solid rgba(33,43,58,.85);
+  }
+  .topbar .inner { max-width: 880px; margin: 0 auto; display: flex; align-items: center; gap: 16px; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text); }
+  .brand .mark { width: 30px; height: 30px; flex: none; display: block; }
+  .brand .txt { display: flex; flex-direction: column; line-height: 1.05; }
+  .brand .name { font-size: 17.5px; font-weight: 750; letter-spacing: -.025em; }
+  .brand .name em { font-style: normal; color: var(--accent); }
+  .brand .tag { font-size: 9.5px; letter-spacing: .17em; text-transform: uppercase; color: var(--muted); margin-top: 3px; }
+  .topnav { margin-left: auto; display: flex; gap: 2px; flex-wrap: wrap; align-items: center; }
+  .topnav a {
+    font-size: 13.5px; color: var(--muted); text-decoration: none;
+    padding: 7px 11px; border-radius: 8px; transition: color .15s, background .15s;
+  }
+  .topnav a:hover { color: var(--text); background: rgba(255,255,255,.055); }
+  .topnav a.active { color: var(--accent); }
+  .topnav a.json { color: var(--accent2); font-variant-numeric: tabular-nums; }
+  @media (max-width: 680px) { .topnav .hide-sm { display: none; } }
+  @media (max-width: 420px) { .brand .tag { display: none; } }
+
+  /* ---------- Hero ---------- */
+  header { padding: 56px 0 32px; }
+  .eyebrow {
+    display: block; font-size: 12px; letter-spacing: .18em; text-transform: uppercase;
+    color: var(--muted); margin: 0 0 16px; font-weight: 600;
+  }
+  .eyebrow b { color: var(--accent); font-weight: 700; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--accent); background: rgba(95,224,211,.09);
+    border: 1px solid rgba(95,224,211,.25); padding: 5px 12px; border-radius: 100px;
+  }
+  .badge.bad { color: var(--danger); border-color: rgba(248,81,73,.35); background: rgba(248,81,73,.08); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .3; } }
+  h1 {
+    font-size: clamp(28px, 4.6vw, 40px); line-height: 1.2; margin: 20px 0 14px;
+    letter-spacing: -.02em; font-weight: 700;
+  }
+  h1 .grad {
+    background: linear-gradient(96deg, var(--accent) 10%, var(--accent2) 90%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .lead { font-size: 17px; color: var(--muted); margin: 0 0 8px; max-width: 680px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12.5px; color: var(--muted); margin-top: 16px; }
+  .meta b { color: var(--text); font-weight: 600; }
+
+  /* ---------- Sections ---------- */
+  section { margin: 48px 0; }
+  h2 { font-size: 23px; margin: 0 0 8px; letter-spacing: -.01em; }
+  h2 .num {
+    font-size: 13px; color: var(--accent); border: 1px solid rgba(95,224,211,.3);
+    border-radius: 8px; padding: 2px 8px; margin-right: 10px; vertical-align: 3px; font-weight: 600;
+  }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 15px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 22px;
+    transition: border-color .18s, box-shadow .18s;
+  }
+  .card + .card { margin-top: 14px; }
+  .card:hover { border-color: #2c3c52; box-shadow: 0 10px 30px -18px rgba(0,0,0,.9); }
+  .card h3 { margin: 0 0 10px; font-size: 16px; }
+
+  /* ---------- Stats ---------- */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .stat .v { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+  .stat .k { font-size: 12.5px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+  .stat .v.ok { color: var(--ok); }
+  .stat .v.warn { color: var(--warn); }
+  .stat .v.bad { color: var(--danger); }
+  .stat .v.acc { color: var(--accent); }
+
+  /* ---------- Tables ---------- */
+  table.kv { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.kv th, table.kv td { text-align: right; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  table.kv th:first-child, table.kv td:first-child { text-align: left; color: var(--muted); font-weight: 400; }
+  table.kv th { font-size: 11.5px; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: .04em; }
+  table.kv td { font-variant-numeric: tabular-nums; }
+  table.kv tbody tr:last-child td { border-bottom: none; }
+  .tablewrap { overflow-x: auto; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+
+  /* ---------- Pills ---------- */
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600;
+    padding: 2px 9px; border-radius: 100px; border: 1px solid var(--border); color: var(--muted);
+    vertical-align: 1px;
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(63,185,80,.35); background: rgba(63,185,80,.08); }
+  .pill.bad { color: var(--danger); border-color: rgba(248,81,73,.35); background: rgba(248,81,73,.08); }
+  .pill.warn { color: var(--warn); border-color: rgba(227,179,65,.35); background: rgba(227,179,65,.08); }
+  .pill.acc { color: var(--accent); border-color: rgba(95,224,211,.35); background: rgba(95,224,211,.08); }
+
+  .honest { border-left: 3px solid var(--warn); background: rgba(227,179,65,.05); }
+  .honest ul { margin: 10px 0 0; padding-left: 20px; }
+  .honest li { margin-bottom: 8px; font-size: 14px; color: #cfd9e6; }
+  .honest li b { color: var(--text); }
+
+  .goodbox { border-left: 3px solid var(--ok); background: rgba(63,185,80,.06); }
+  .badbox { border-left: 3px solid var(--danger); background: rgba(248,81,73,.06); }
+  .note { font-size: 12.5px; color: var(--muted); line-height: 1.55; margin: 12px 0 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .chip { background: #0b1017; border: 1px solid var(--border); border-radius: 9px; padding: 7px 11px; font-size: 13px; }
+  .chip b { color: var(--accent); font-variant-numeric: tabular-nums; }
+
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--accent2); font-size: 13.5px; }
+  pre {
+    background: #0b1017; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; overflow-x: auto; font-size: 12px; line-height: 1.5; color: #cfd9e6;
+  }
+
+  footer {
+    margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--border);
+    display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between;
+    align-items: center; font-size: 13.5px; color: var(--muted);
+  }
+  .fbrand { display: inline-flex; align-items: baseline; gap: 7px; }
+  .fbrand .fname { font-size: 16px; font-weight: 750; letter-spacing: -.02em; color: var(--text); }
+  .fbrand .fname em { font-style: normal; color: var(--accent); }
+  .fbrand .fsep { color: var(--border); }
+  .fbrand .fsub { font-size: 13px; color: var(--accent2); }
+  .flinks { display: flex; gap: 14px; flex-wrap: wrap; }
+  footer a { color: var(--accent2); text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
+
+  .refresh {
+    background: transparent; color: var(--accent); border: 1px solid var(--border);
+    padding: 7px 14px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    cursor: pointer; font-family: inherit;
+  }
+  .refresh:hover { border-color: var(--accent); }
+  .refresh:disabled { opacity: .5; cursor: wait; }
+  .updated { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .err { color: var(--danger); font-size: 14px; margin-top: 10px; display: none; }
+  .err.on { display: block; }
+  .dim { color: var(--muted); }
+  html { scroll-behavior: smooth; }
+  ::selection { background: rgba(95,224,211,.28); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<nav class="topbar" aria-label="Основная навигация">
+  <div class="inner">
+    <a class="brand" href="/" aria-label="TarNet — на главную">
+      <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true" focusable="false">
+        <rect x="1.5" y="1.5" width="29" height="29" rx="9" fill="url(#tnGrad)"/>
+        <path d="M16 12.8v-2.6M18.7 17.5l2.3 1.4M13.3 17.5l-2.3 1.4" stroke="#062522" stroke-width="1.7" stroke-linecap="round"/>
+        <circle cx="16" cy="16" r="3.1" fill="#062522"/>
+        <circle cx="16" cy="8.4" r="2.1" fill="#062522"/>
+        <circle cx="22.8" cy="19.9" r="2.1" fill="#062522"/>
+        <circle cx="9.2" cy="19.9" r="2.1" fill="#062522"/>
+        <defs>
+          <linearGradient id="tnGrad" x1="0" y1="0" x2="32" y2="32">
+            <stop stop-color="#5fe0d3"/><stop offset="1" stop-color="#3b82f6"/>
+          </linearGradient>
+        </defs>
+      </svg>
+      <span class="txt">
+        <span class="name">Tar<em>Net</em></span>
+        <span class="tag">Tokenized AI Resource Network</span>
+      </span>
+    </a>
+    <div class="topnav">
+      <a class="hide-sm" href="/#how">Как работает</a>
+      <a class="hide-sm" href="/#money">Экономика</a>
+      <a class="hide-sm" href="/console.html">Консоль</a>
+      <a class="hide-sm" href="/app/">Приложение</a>
+      <a class="active" href="/health" aria-current="page">Статус сети</a>
+      <a class="json" href="/health?format=json" title="Тот же ответ в JSON">JSON</a>
+    </div>
+  </div>
+</nav>
+
+<div class="wrap">
+  <header>
+    <span class="eyebrow"><b>TarNet</b> · Health</span>
+    <span class="badge" id="badge"><span class="dot"></span> <span id="badgeText">проверяем сеть…</span></span>
+    <h1>Сеть работает —<br>и это <span class="grad">можно проверить</span></h1>
+    <p class="lead">
+      Это тот же ответ, который отдаёт <span class="mono">/health</span> для мониторинга, — только
+      по-человечески. Инвариант денег, казна, эпоха, воркеры и честные оговорки: без «должно работать».
+    </p>
+    <div class="meta">
+      <span>сборка <b id="mBuild">—</b></span>
+      <span>схема <b id="mSchema">—</b></span>
+      <span>обновлено <b id="mTime">—</b></span>
+      <span><button class="refresh" id="btnRefresh" type="button">Обновить</button></span>
+      <span class="updated" id="mAge"></span>
+    </div>
+    <div class="err" id="err"></div>
+  </header>
+
+  <section>
+    <h2><span class="num">1</span>Кто сейчас в сети</h2>
+    <p class="sub">Живые воркеры и режим модели. Ноль — это честный ноль, а не «неизвестно».</p>
+    <div class="stats">
+      <div class="stat"><div class="v" id="sWorkers">—</div><div class="k">воркеров по HTTP/WS</div></div>
+      <div class="stat"><div class="v" id="sP2p">—</div><div class="k">воркеров по P2P</div></div>
+      <div class="stat"><div class="v" id="sMode">—</div><div class="k">режим LLM</div></div>
+      <div class="stat"><div class="v" id="sCommittee">—</div><div class="k">комитет валидаторов</div></div>
+      <div class="stat"><div class="v" id="sPii">—</div><div class="k">запросов с PII заблокировано сегодня</div></div>
+    </div>
+    <p class="note" id="modeNote"></p>
+  </section>
+
+  <section>
+    <h2><span class="num">2</span>Инвариант денег</h2>
+    <p class="sub">Сумма распределённого должна в точности равняться собранному. Delta ≠ 0 — это красный флаг, а не округление.</p>
+
+    <div class="card" id="conservCard">
+      <h3>Леджер работы (dPoUW) <span class="pill" id="cHold">—</span></h3>
+      <div class="tablewrap">
+        <table class="kv">
+          <thead><tr><th>Показатель</th><th>TAR</th><th>Пояснение</th></tr></thead>
+          <tbody>
+            <tr><td>Собрано (gross)</td><td id="cGross">—</td><td class="dim">комиссия + бонус эпохи</td></tr>
+            <tr><td>Распределено</td><td id="cDist">—</td><td class="dim">воркер + сжигание + казна + роялти</td></tr>
+            <tr><td>Delta</td><td id="cDelta">—</td><td class="dim">должно быть ровно 0</td></tr>
+            <tr><td>Зарезервировано</td><td id="cReserved">—</td><td class="dim">в работе, ещё не распределено</td></tr>
+            <tr><td>Непротиворечивых строк</td><td id="cRows">—</td><td class="dim">0 — все чеки сходятся</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Tier 6 (BYOK) <span class="pill" id="t6Hold">—</span></h3>
+      <div class="tablewrap">
+        <table class="kv">
+          <tbody>
+            <tr><td>Вызовов</td><td id="t6Calls">—</td><td class="dim">внешние вызовы с ключом клиента</td></tr>
+            <tr><td>Собрано</td><td id="t6Gross">—</td><td class="dim">комиссия за оркестрацию</td></tr>
+            <tr><td>Распределено</td><td id="t6Dist">—</td><td class="dim">кэшбэк + сжигание + казна</td></tr>
+            <tr><td>Delta</td><td id="t6Delta">—</td><td class="dim">должно быть ровно 0</td></tr>
+            <tr><td>Оплачено клиентом / эмиссией</td><td id="t6Fund">—</td><td class="dim">два разных источника денег</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card honest">
+      <h3 style="color:var(--warn);">Faucet: напечатанное отдельно от заработанного</h3>
+      <div class="chips">
+        <span class="chip">выдач: <b id="fClaims">—</b></span>
+        <span class="chip">всего TAR: <b id="fTotal">—</b></span>
+      </div>
+      <p class="note" id="fNote">Это разовые выдачи на адрес, а не заработок. Поэтому они стоят рядом с инвариантом, но не внутри него.</p>
+    </div>
+
+    <div class="card">
+      <h3>Он-чейн расчёты</h3>
+      <p style="margin:0; font-size:14px;" id="onchainLine">—</p>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">3</span>Казна и эпоха</h2>
+    <p class="sub">Баланс общего фонда, состояние фиатного резерва и сколько эмиссии выпущено в текущей эпохе.</p>
+
+    <div class="stats">
+      <div class="stat"><div class="v" id="sTreasury">—</div><div class="k">TAR в казне</div></div>
+      <div class="stat"><div class="v" id="sReserve">—</div><div class="k">фиатный резерв, USDC</div></div>
+      <div class="stat"><div class="v" id="sReserveStatus">—</div><div class="k">состояние резерва</div></div>
+      <div class="stat"><div class="v" id="sEpoch">—</div><div class="k">текущая эпоха</div></div>
+    </div>
+
+    <div class="card">
+      <h3>Эпоха <span class="pill acc" id="epochPill">—</span></h3>
+      <div class="tablewrap">
+        <table class="kv">
+          <tbody>
+            <tr><td>Эмиссия за эпоху</td><td id="eEmission">—</td><td class="dim">TAR, по расписанию протокола</td></tr>
+            <tr><td>Выпущено (released)</td><td id="eReleased">—</td><td class="dim">доступно к распределению</td></tr>
+            <tr><td>Распределено</td><td id="eDist">—</td><td class="dim">фактически начислено</td></tr>
+            <tr><td>Не забрано</td><td id="eUnclaimed">—</td><td class="dim">осталось в пуле эпохи</td></tr>
+            <tr><td>Халвинг</td><td id="eHalv">—</td><td class="dim">период, эпох</td></tr>
+            <tr><td>Длительность эпохи</td><td id="eDur">—</td><td class="dim">секунд</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Фиатный резерв</h3>
+      <div class="tablewrap">
+        <table class="kv">
+          <tbody>
+            <tr><td>Резерв, USDC</td><td id="rUsd">—</td><td class="dim">задел под операционные расходы</td></tr>
+            <tr><td>Месячный OPEX</td><td id="rOpex">—</td><td class="dim">порог из конфига</td></tr>
+            <tr><td>Курс оракула</td><td id="rOracle">—</td><td class="dim">пока не заполняется — это задел Phase 2.5</td></tr>
+            <tr><td>Обновлён</td><td id="rOracleTs">—</td><td class="dim">время последнего обновления</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">4</span>Параметры экономики</h2>
+    <p class="sub">Ровно те константы, по которым считаются начисления. Их же отдаёт <span class="mono">/config</span>.</p>
+    <div class="card">
+      <div class="tablewrap">
+        <table class="kv">
+          <thead><tr><th>Параметр</th><th>Значение</th><th>Смысл</th></tr></thead>
+          <tbody>
+            <tr><td>Цена</td><td id="pPrice">—</td><td class="dim">USD за 1 млн токенов</td></tr>
+            <tr><td>Курс</td><td id="pRate">—</td><td class="dim">USD за 1 TAR (учётная единица стенда)</td></tr>
+            <tr><td>Комиссия протокола</td><td id="pFee">—</td><td class="dim">доля с каждого запроса</td></tr>
+            <tr><td>Сжигание</td><td id="pBurn">—</td><td class="dim">навсегда выводится из оборота</td></tr>
+            <tr><td>Казна</td><td id="pTreasury">—</td><td class="dim">общий фонд сети</td></tr>
+            <tr><td>Роялти автору модели</td><td id="pRoyalty">—</td><td class="dim">доля владельцу адаптера</td></tr>
+            <tr><td>Режим наград</td><td id="pRewardMode">—</td><td class="dim">bootstrap / demand / hybrid</td></tr>
+            <tr><td>Подпись чеков</td><td id="pAlg">—</td><td class="dim">алгоритм проверки</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="chips" id="tierChips"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">5</span>Система и P2P</h2>
+    <p class="sub">Где лежит база, сколько она весит и что известно про P2P-транспорт снаружи.</p>
+    <div class="card">
+      <div class="tablewrap">
+        <table class="kv">
+          <tbody>
+            <tr><td>База данных</td><td class="mono" id="dbPath">—</td><td class="dim">полный путь, не basename</td></tr>
+            <tr><td>Размер базы</td><td id="dbSize">—</td><td class="dim">0 байт — признак, что открыт не тот файл</td></tr>
+            <tr><td>P2P capabilities</td><td id="p2pCaps">—</td><td class="dim">есть ли живая запись с моделями</td></tr>
+            <tr><td>P2P-модели</td><td id="p2pFams">—</td><td class="dim">семейства, объявленные воркерами</td></tr>
+            <tr><td>P2P-транспорт</td><td id="p2pKnown">—</td><td class="dim">известен ли мост серверу</td></tr>
+            <tr><td>Записей P2P-воркеров</td><td id="p2pRecords">—</td><td class="dim">DHT-записи, не каналы</td></tr>
+            <tr><td>TTL задачи воркера</td><td id="wTtl">—</td><td class="dim">мс</td></tr>
+            <tr><td>Окно активности</td><td id="wWin">—</td><td class="dim">мс</td></tr>
+            <tr><td>Процессы cloudflared</td><td id="cfProc">—</td><td class="dim">на проде ожидается 0</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Шлюз подписи</h3>
+      <p style="margin:0; font-size:14px;" class="mono" id="gwAddr">—</p>
+      <details>
+        <summary>Публичный ключ (Ed25519)</summary>
+        <pre id="gwKey">—</pre>
+      </details>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="num">6</span>Чего эти числа не значат</h2>
+    <p class="sub">Границы стенда, названные прямо. Health — это факт, а не обещание.</p>
+    <div class="card honest">
+      <ul id="honestList">
+        <li><b>Он-чейн расчёты синтетические.</b> Записи создаются локально, блокчейна за ними нет.</li>
+        <li><b>Faucet — это напечатанные деньги.</b> Они не входят в инвариант и не являются заработком.</li>
+        <li><b>PII-фильтр работает по регулярным выражениям.</b> ONNX-модель NER не загружена, пока не включена явно.</li>
+        <li><b>Режим LLM.</b> <span class="mono">deterministic_fallback</span> означает, что живых воркеров нет и ответ эмулируется сервером.</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <div class="fbrand">
+      <span class="fname">Tar<em>Net</em></span>
+      <span class="fsep">/</span>
+      <span class="fsub">Tokenized AI Resource Network</span>
+    </div>
+    <div class="flinks">
+      <a href="/">Главная</a>
+      <a href="/console.html">Консоль</a>
+      <a href="/app/">Приложение</a>
+      <a href="/health?format=json">JSON</a>
+    </div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+
+  function num(x, d) {
+    var n = Number(x);
+    if (!isFinite(n)) return '—';
+    var digits = (d === undefined) ? 6 : d;
+    if (n === 0) return '0';
+    if (Math.abs(n) < 0.000001) return n.toExponential(2);
+    return n.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: digits });
+  }
+  function int(x) {
+    var n = Number(x);
+    if (!isFinite(n)) return '—';
+    return n.toLocaleString('ru-RU', { maximumFractionDigits: 0 });
+  }
+  function pct(x) {
+    var n = Number(x);
+    if (!isFinite(n)) return '—';
+    return (n * 100).toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + '%';
+  }
+  function bytes(x) {
+    var n = Number(x);
+    if (!isFinite(n) || n < 0) return '—';
+    if (n < 1024) return n + ' Б';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+    return (n / 1024 / 1024).toFixed(2) + ' МБ';
+  }
+  function ts(ms) {
+    var n = Number(ms);
+    if (!isFinite(n) || n <= 0) return '—';
+    try { return new Date(n).toLocaleString('ru-RU', { hour12: false }); } catch (e) { return '—'; }
+  }
+  function text(v, dash) {
+    if (v === null || v === undefined || v === '') return dash || '—';
+    return String(v);
+  }
+
+  var MODE_LABEL = {
+    worker: 'живой воркер',
+    deterministic_fallback: 'детерминированный fallback',
+    external_provider: 'внешний провайдер',
+  };
+  var REASON_LABEL = {
+    no_workers: 'нет живых воркеров',
+    no_provider: 'не выбран внешний провайдер',
+    no_key: 'нет ключа внешнего провайдера',
+  };
+  var RESERVE_LABEL = {
+    ok: 'в норме',
+    low: 'низкий',
+    critical: 'критический',
+    unknown: 'не настроен',
+  };
+
+  function setPill(el, ok, yes, no) {
+    el.textContent = ok ? yes : no;
+    el.className = 'pill ' + (ok ? 'ok' : 'bad');
+  }
+  function setV(el, value, cls) {
+    el.textContent = value;
+    el.className = 'v' + (cls ? ' ' + cls : '');
+  }
+
+  function render(h) {
+    var okStatus = h.status === 'ok';
+
+    // Шапка
+    var badge = $('badge');
+    badge.className = 'badge' + (okStatus ? '' : ' bad');
+    $('badgeText').textContent = okStatus ? 'сеть отвечает' : 'сеть отвечает с ошибкой';
+    $('mBuild').textContent = text(h.buildVersion);
+    $('mSchema').textContent = text(h.version);
+    $('mTime').textContent = ts(h.timestamp);
+    $('mAge').textContent = '';
+
+    // 1. Воркеры и режим
+    setV($('sWorkers'), int(h.active_workers), h.active_workers > 0 ? 'ok' : '');
+    setV($('sP2p'), int(h.active_p2p_workers), h.active_p2p_workers > 0 ? 'ok' : '');
+    setV($('sMode'), MODE_LABEL[h.llm_mode] || text(h.llm_mode), h.llm_mode === 'worker' ? 'ok' : 'warn');
+    var cm = h.committee || {};
+    setV($('sCommittee'), int(cm.eligible) + ' / ' + int(cm.required), (cm.eligible >= cm.required) ? 'ok' : 'warn');
+    setV($('sPii'), int(h.pii_blocked_today), '');
+
+    var reason = h.llm_mode_reason ? (REASON_LABEL[h.llm_mode_reason] || h.llm_mode_reason) : '';
+    $('modeNote').textContent =
+      (h.llm_mode === 'worker'
+        ? 'Ответ считает живой воркер; сервер только маршрутизирует задачу. '
+        : 'Модель отвечает не живьём: ' + (reason || 'причина не указана') + '. ')
+      + 'Комитет: кандидатов ' + int(cm.candidates) + ', проходят по стейку ' + int(cm.eligible) +
+      ', нужно ' + int(cm.required) + (cm.reason ? ' (причина: ' + cm.reason + ')' : '') + '.';
+
+    // 2. Инвариант
+    var c = h.conservation || {};
+    var holds = c.holds === true && Number(c.delta) === 0;
+    $('cGross').textContent = num(c.gross);
+    $('cDist').textContent = num(c.distributed);
+    $('cDelta').textContent = num(c.delta);
+    $('cReserved').textContent = num(c.reservedTar);
+    $('cRows').textContent = int(c.inconsistentRows);
+    setPill($('cHold'), holds, 'delta = 0', 'delta ≠ 0');
+    $('conservCard').className = 'card ' + (holds ? 'goodbox' : 'badbox');
+
+    var t6 = h.conservationTier6 || {};
+    var t6Holds = t6.holds === true && Number(t6.delta) === 0;
+    $('t6Calls').textContent = int(t6.calls);
+    $('t6Gross').textContent = num(t6.gross);
+    $('t6Dist').textContent = num(t6.distributed);
+    $('t6Delta').textContent = num(t6.delta);
+    $('t6Fund').textContent = int(t6.fundedByClient) + ' / ' + int(t6.fundedByEmission);
+    setPill($('t6Hold'), t6Holds, 'delta = 0', 'delta ≠ 0');
+
+    var f = h.faucetEmission || {};
+    $('fClaims').textContent = int(f.claims);
+    $('fTotal').textContent = num(f.totalTar, 4);
+    $('fNote').textContent = (f.note || 'Это разовые выдачи на адрес, а не заработок.')
+      + ' Сейчас напечатано ' + num(f.totalTar, 4) + ' TAR, и это не входит в delta леджера.';
+
+    var oc = h.onchain || {};
+    $('onchainLine').innerHTML = oc.simulated
+      ? 'Расчётов: <b>' + int(oc.settlements) + '</b>. <span class="pill warn">симулировано</span> '
+        + '<span class="dim">' + text(oc.note, 'блокчейна за записями нет') + '</span>'
+      : 'Расчётов: <b>' + int(oc.settlements) + '</b>. <span class="pill ok">он-чейн</span>';
+
+    // 3. Казна и эпоха
+    var tr = h.treasury || {};
+    setV($('sTreasury'), num(h.treasuryBalanceTar, 4), 'acc');
+    setV($('sReserve'), num(tr.reserveUsdc, 4), '');
+    var rs = tr.reserveStatus || 'unknown';
+    setV($('sReserveStatus'), RESERVE_LABEL[rs] || rs, rs === 'ok' ? 'ok' : (rs === 'critical' ? 'bad' : 'warn'));
+    var ep = h.epoch || {};
+    setV($('sEpoch'), int(ep.index), '');
+
+    $('epochPill').textContent = 'эпоха ' + int(ep.index);
+    $('eEmission').textContent = num(ep.emissionTar, 4);
+    $('eReleased').textContent = num(ep.releasedTar, 4);
+    $('eDist').textContent = num(ep.distributedTar, 4);
+    $('eUnclaimed').textContent = num(ep.unclaimedTar, 4);
+    $('eHalv').textContent = int(ep.halvingPeriodEpochs);
+    $('eDur').textContent = int(ep.durationSec);
+
+    $('rUsd').textContent = num(tr.reserveUsdc, 4);
+    $('rOpex').textContent = '$' + num(tr.monthlyOpexUsd, 2);
+    $('rOracle').textContent = tr.lastOracleRate === null ? '—' : num(tr.lastOracleRate, 6);
+    $('rOracleTs').textContent = ts(tr.lastOracleUpdate);
+
+    // 4. Экономика
+    var p = h.priceFloor || {};
+    $('pPrice').textContent = '$' + num(p.usdPer1MTokens, 2);
+    $('pRate').textContent = '$' + num(p.usdPerTar, 2);
+    $('pFee').textContent = pct(p.protocolFeeRate);
+    $('pBurn').textContent = pct(p.burnRate);
+    $('pTreasury').textContent = pct(p.treasuryRate);
+    $('pRoyalty').textContent = pct(p.loraRoyaltyRate);
+    $('pRewardMode').textContent = text(h.rewardMode);
+    $('pAlg').textContent = text(h.signatureAlg);
+
+    var tw = h.tierWeights || {};
+    $('tierChips').innerHTML = Object.keys(tw).map(function (k) {
+      return '<span class="chip">' + k + ' × <b>' + num(tw[k], 2) + '</b></span>';
+    }).join('') || '<span class="chip dim">веса не переданы</span>';
+
+    // 5. Система и P2P
+    $('dbPath').textContent = text(h.database);
+    $('dbSize').textContent = bytes(h.databaseBytes);
+    var caps = h.p2p_capabilities_configured;
+    $('p2pCaps').innerHTML = caps === null
+      ? '<span class="pill warn">мост не ответил</span>'
+      : (caps ? '<span class="pill ok">настроены</span>' : '<span class="pill">не настроены</span>');
+    var fams = Array.isArray(h.p2p_model_families) ? h.p2p_model_families : [];
+    $('p2pFams').textContent = fams.length ? fams.join(', ') : '—';
+    $('p2pKnown').innerHTML = h.p2p_transport_known
+      ? '<span class="pill ok">известен</span>'
+      : '<span class="pill warn">неизвестен</span>';
+    $('p2pRecords').textContent = int(h.p2p_worker_records);
+    $('wTtl').textContent = int(h.worker_task_ttl_ms);
+    $('wWin').textContent = int(h.worker_active_window_ms);
+    var cf = Number(h.cloudflared_processes);
+    $('cfProc').innerHTML = isFinite(cf)
+      ? '<span class="pill ' + (cf === 0 ? 'ok' : 'warn') + '">' + int(cf) + '</span>'
+      : '—';
+
+    var g = h.gateway || {};
+    $('gwAddr').textContent = text(g.address);
+    $('gwKey').textContent = text(g.publicKeyPem);
+
+    // 6. Оговорки — динамические
+    var honest = [];
+    if (oc.simulated) honest.push('<li><b>Он-чейн расчёты синтетические.</b> ' + int(oc.settlements) + ' записей созданы локально (' + text(oc.note, 'блокчейна нет') + ').</li>');
+    if (f.claims) honest.push('<li><b>Faucet — это напечатанные деньги.</b> ' + int(f.claims) + ' выдач на ' + num(f.totalTar, 4) + ' TAR; в инвариант они не входят.</li>');
+    var pii = h.pii_classifier || {};
+    if (pii.note) honest.push('<li><b>PII-фильтр.</b> ' + text(pii.note) + (pii.enabled ? ' <span class="pill ok">включён</span>' : ' <span class="pill">выключен</span>') + '</li>');
+    if (h.llm_mode !== 'worker') honest.push('<li><b>Режим LLM — <span class="mono">' + text(h.llm_mode) + '</span>.</b> Живого ответа модели сейчас нет' + (h.llm_mode_reason ? ' (' + (REASON_LABEL[h.llm_mode_reason] || h.llm_mode_reason) + ')' : '') + '.</li>');
+    if (h.warning) honest.push('<li><b>Предупреждение сервера:</b> ' + text(h.warning) + '</li>');
+    $('honestList').innerHTML = honest.join('');
+  }
+
+  var lastOk = 0;
+  function load() {
+    var btn = $('btnRefresh');
+    btn.disabled = true;
+    fetch('/health?format=json', { headers: { 'Accept': 'application/json' }, cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (h) {
+        $('err').className = 'err';
+        render(h);
+        lastOk = Date.now();
+      })
+      .catch(function (e) {
+        var el = $('err');
+        el.textContent = 'Не удалось получить /health: ' + e.message;
+        el.className = 'err on';
+        $('badge').className = 'badge bad';
+        $('badgeText').textContent = 'нет ответа';
+      })
+      .then(function () { btn.disabled = false; });
+  }
+
+  $('btnRefresh').addEventListener('click', load);
+
+  function tickAge() {
+    if (!lastOk) return;
+    var s = Math.max(0, Math.round((Date.now() - lastOk) / 1000));
+    $('mAge').textContent = s < 2 ? 'только что' : s + ' с назад';
+  }
+
+  load();
+  setInterval(function () {
+    if (!document.hidden) load();
+  }, 5000);
+  setInterval(tickAge, 1000);
+})();
+</script>
+</body>
+</html>

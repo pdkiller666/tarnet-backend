@@ -3860,7 +3860,29 @@ function countCloudflaredProcesses() {
   return n;
 }
 
-app.get('/health', async (_req, res) => {
+app.get('/health', async (req, res) => {
+  /* HTML-визуализация того же ответа (2.29.35).
+   *
+   * ПОЧЕМУ CONTENT NEGOTIATION, А НЕ ОТДЕЛЬНЫЙ АДРЕС. `/health` — контракт
+   * мониторинга: его читают verify.sh, watch-скрипты и сам воркер, и менять
+   * адрес или тело значило бы сломать всех потребителей ради вида. Поэтому
+   * JSON остаётся умолчанием (curl и fetch без Accept получают ровно прежний
+   * ответ), а человек в браузере — страницу: навигация присылает
+   * `Accept: text/html`, и только она получает HTML. `?format=json` — явный
+   * выход для тех, кто открывает адрес из строки браузера, но хочет данные.
+   *
+   * ПОЧЕМУ sendFile, А НЕ ШАБЛОН В СТРОКЕ. Страница — статика в `ui/`, как
+   * лендинг и консоль; держать 35 КБ разметки в server.js значило бы
+   * смешать контракт API с вёрсткой и потерять предпросмотр в редакторе. */
+  const wantsHtml = req.query.format !== 'json'
+    && req.accepts(['json', 'html']) === 'html';
+  if (wantsHtml) {
+    /* `no-cache`: страница ссылается на живые числа, и открытая вкладка
+     * должна видеть текущую сборку, а не вчерашнюю оболочку. */
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(path.join(__dirname, 'ui', 'health.html'));
+  }
+
   const totals = ledger.totals();
   const bad = get(`SELECT COUNT(*) AS c FROM work_receipts
                    WHERE ABS(burnTar + treasuryTar + royaltyTar + rewardTar - (feeGrossTar + blockRewardTar)) > 1e-6`).c;
