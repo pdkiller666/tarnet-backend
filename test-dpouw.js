@@ -13799,6 +13799,275 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     }
   }
 
+  /* §72 — СКЛЕЙКА P2P-ПУТИ (2.30.0).
+   *
+   * ЗАЧЕМ ЭТА СЕКЦИЯ ВООБЩЕ НУЖНА. §71 доказал каждый элемент по
+   * отдельности: канал умеет слать, грант подписывается, settle платит.
+   * Но в `app.js` эти три модуля НЕ ВЫЗЫВАЛИСЬ — кнопка шла в
+   * `POST /inference`, и «транспорт работает» было правдой о библиотеке и
+   * неправдой о продукте. Здесь проверяется ровно то, чего не хватало:
+   * ПОРЯДОК и связность. Грепать текст было бы бесполезно — порядок ошибок
+   * не видит; поэтому гоняется настоящее `submitOverP2p` с фейковым каналом
+   * и НАСТОЯЩИМ `POST /p2p/settle`.
+   *
+   * ПОЧЕМУ ПОРЯДОК — ПРЕДМЕТ ПРОВЕРКИ, А НЕ ДЕТАЛЬ. `modelHash` живёт
+   * только на воркере (кадр `{type:'models'}`); в `/worker/status` — имена,
+   * в DHT — семейства. Собрать грант до канала невозможно: получится
+   * `E_MODEL/hash_unknown` уже после открытия соединения. Поэтому
+   * последовательность `models` → `task` фиксируется счётчиком кадров.
+   */
+  section('72. Склейка P2P-пути: канал → модели → грант → settle');
+  {
+    const nodeCrypto = require('crypto');
+    const tg = await import('./p2p-node/task-grant.js');
+    const th = await import('./p2p-node/task-handler.js');
+    const wr = await import('./p2p-node/worker-record.js');
+    const settleClient = require('./app/settle-client.js');
+    const submitMod = require('./app/p2p-submit.js');
+    const grantSignMod = require('./app/grant-sign.js');
+
+    /* 72.0 Семейство модели — ОДНО правило на обе стороны. Воркер
+     * объявляет провайдера под семейством (`qwen2.5-coder`), клиент ищет
+     * по своему `modelId`. Расхождение даёт «никого не нашли» при живом
+     * воркере — самый дорогой вид дефекта: сеть работает, а поиск нет.
+     * Копия правила в `p2p-submit.js` сверяется с оригиналом на таблице. */
+    {
+      const cases = ['qwen2.5-coder:1.5b', 'qwen2.5-coder', 'llama3:8b',
+        'org/model', 'org/model:v2', 'mixtral', ':bad'];
+      const diff = cases.filter((c) => submitMod.modelFamily(c) !== wr.normalizeModelFamily(c));
+      ok('72.0 modelFamily клиента совпадает с normalizeModelFamily воркера',
+        diff.length === 0, { cases, diff });
+    }
+
+    /* ---- выбор модели: строгость -*/ 
+    const MODELS = [
+      { name: 'qwen2.5-coder:7b', digest: 'sha256:' + 'b'.repeat(64) },
+      { name: 'llama3:8b', digest: 'sha256:' + 'c'.repeat(64) },
+      { name: 'broken', digest: 'not-a-digest' },
+    ];
+    const pExact = submitMod.pickModel(MODELS, 'llama3:8b');
+    ok('72.1 pickModel находит модель по точному имени и берёт её дайджест',
+      pExact.ok === true && pExact.name === 'llama3:8b'
+      && pExact.modelHash === 'sha256:' + 'c'.repeat(64), pExact);
+
+    /* Другой ТЕГ того же семейства — другая модель. Откат «по семейству»
+     * предъявил бы к оплате работу не за ту модель, поэтому его нет. */
+    const pWrongTag = submitMod.pickModel(MODELS, 'qwen2.5-coder:1.5b');
+    ok('72.2 pickModel НЕ подменяет :1.5b на :7b (другой тег — другая модель)',
+      pWrongTag.ok === false && pWrongTag.error === 'MODEL_NOT_ON_WORKER', pWrongTag);
+
+    const pPunct = submitMod.pickModel([{ name: 'qwen2.5-coder:1.5b', digest: 'sha256:' + 'd'.repeat(64) }],
+      'qwen2.5-coder-1.5b');
+    ok('72.3 pickModel терпит пунктуацию (catalog `-1.5b` = ollama `:1.5b`)',
+      pPunct.ok === true && pPunct.name === 'qwen2.5-coder:1.5b', pPunct);
+
+    const pBadDigest = submitMod.pickModel(MODELS, 'broken');
+    ok('72.4 модель без валидного дайджеста не годится для гранта',
+      pBadDigest.ok === false && pBadDigest.error === 'MODEL_HASH_UNKNOWN', pBadDigest);
+
+    /* ---- дешёвые отказы БЕЗ сети ----
+     * Заглушки модулей, а не пустые объекты: проверяется отказ ПО ВХОДУ, и
+     * без заглушек модуль честно ответил бы `NO_GRANT_MODULE` раньше, чем
+     * дошёл до промпта — тест называл бы одно, а мерил другое. */
+    let connectCalls = 0;
+    const spyWebrtc = { async connect() { connectCalls++; return { ok: false, error: 'SHOULD_NOT_RUN' }; } };
+    const stubDeps = { webrtc: spyWebrtc, grant: { signGrant() {} }, settle: { runTask() {} } };
+    const rEmpty = await submitMod.submitOverP2p({
+      prompt: '', modelId: 'llama3:8b',
+      deps: stubDeps,
+    });
+    ok('72.5 пустой промпт отвергается до сети',
+      rEmpty.ok === false && rEmpty.reason === 'EMPTY_PROMPT' && connectCalls === 0, rEmpty);
+
+    /* Предел 32 КиБ — предел кадра задачи у воркера. Узнать о нём после
+     * открытия канала значит потратить соединение на заведомый отказ. */
+    const rBig = await submitMod.submitOverP2p({
+      prompt: 'x'.repeat(submitMod.MAX_PROMPT_BYTES + 10), modelId: 'llama3:8b',
+      deps: stubDeps,
+    });
+    ok('72.6 промпт больше 32 КиБ отвергается ДО открытия канала',
+      rBig.ok === false && rBig.reason === 'PROMPT_TOO_LARGE' && connectCalls === 0, rBig);
+
+    const rNoModel = await submitMod.submitOverP2p({
+      prompt: 'ок', modelId: '',
+      deps: stubDeps,
+    });
+    ok('72.7 без модели путь не начинается',
+      rNoModel.ok === false && rNoModel.reason === 'NO_MODEL' && connectCalls === 0, rNoModel);
+
+    /* ---- полный путь на изолированном сервере ---- */
+    const MODEL = 'qwen2.5-coder:1.5b';
+    const DIGEST = 'a'.repeat(64);
+    const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+    const mkWorkerKey = () => {
+      const seed = nodeCrypto.randomBytes(32);
+      const priv = nodeCrypto.createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, seed]), format: 'der', type: 'pkcs8' });
+      const spki = nodeCrypto.createPublicKey(priv).export({ format: 'der', type: 'spki' });
+      return { seed, priv, pub: spki.subarray(spki.length - 32) };
+    };
+
+    const srv72 = await spawnServer({ TARNET_REQUIRE_PAYMENT: '1' });
+    try {
+      const base = srv72.base;
+      const workerKp = mkWorkerKey();
+      const workerAddr = tg.addressFromPublicKey(workerKp.pub);
+
+      /* Клиентский ключ — WebCrypto `CryptoKey`: его принимает `grant-sign`,
+       * тот же модуль, что подписывает грант в браузере. Так проверяется
+       * настоящая подпись клиента, а не её имитация. */
+      const clientPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+      const spki = Buffer.from(await crypto.subtle.exportKey('spki', clientPair.publicKey));
+      const rawPub = spki.subarray(spki.length - 32);
+      const pem = '-----BEGIN PUBLIC KEY-----\n'
+        + spki.toString('base64').match(/.{1,64}/g).join('\n')
+        + '\n-----END PUBLIC KEY-----\n';
+      const wal = await apiAt(base, '/wallet', 'POST', { publicKeyPem: pem });
+      const clientAddr = wal.body && wal.body.address;
+      ok('72.8 адрес клиента выведен сервером и совпадает с его ключом',
+        wal.status === 200 && tg.addressFromPublicKey(rawPub) === clientAddr,
+        { status: wal.status, clientAddr });
+
+      const wts = Date.now();
+      const wsig = nodeCrypto.sign(null, Buffer.from(`TARNET_WORKER_POLL:${workerAddr}:${wts}`, 'utf8'), workerKp.priv).toString('base64');
+      await apiAt(base, '/worker/handshake', 'POST', {
+        pubkey: workerKp.pub.toString('hex'), timestamp: wts, signature: wsig, claimedAddress: workerAddr,
+      });
+      await apiAt(base, '/node', 'POST', { address: workerAddr, stake: 30000, reputation: 0.8 });
+      await apiAt(base, '/faucet/claim', 'POST', { address: clientAddr });
+
+      const nsPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-p72-')), 'ns.json');
+      const store = new tg.NonceStore({ file: nsPath });
+      const handler = th.createTaskHandler({
+        store,
+        models: async () => [{ name: MODEL, digest: 'sha256:' + DIGEST }],
+        execute: async (t) => ({ ok: true, payload: { response: 'эхо:' + t.prompt }, usage: { completion_tokens: 64 } }),
+        seed: workerKp.seed,
+        workerAddress: workerAddr,
+      });
+
+      /* Фейковый канал отвечает на `{type:'models'}` и на кадр задачи —
+       * тем же кодом воркера. `frames` фиксирует ПОРЯДОК: именно он
+       * доказывает, что грант собран после моделей, а не до них. */
+      const frames = [];
+      let lastGrant = null;
+      let sessionClosed = false;
+      let connectArg = null;
+      const channel = (() => {
+        const listeners = [];
+        return {
+          readyState: 'open',
+          addEventListener: (t, fn) => { if (t === 'message') listeners.push(fn); },
+          removeEventListener: (t, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+          __emit: (payload) => { const ev = { data: JSON.stringify(payload) }; listeners.slice().forEach((fn) => fn(ev)); },
+        };
+      })();
+      const session = {
+        channel,
+        send(payload) {
+          frames.push(payload.type);
+          if (payload.type === 'models') {
+            Promise.resolve().then(() => channel.__emit({
+              type: 'models',
+              models: [{ name: MODEL, digest: 'sha256:' + DIGEST }],
+              timestampMs: Date.now(),
+            }));
+          }
+          return { ok: true };
+        },
+        sendTask(task) {
+          frames.push('task');
+          lastGrant = task.grant;
+          Promise.resolve().then(async () => {
+            const raw = await handler(JSON.stringify({ type: 'task', grant: task.grant, prompt: task.prompt }));
+            channel.__emit(JSON.parse(raw));
+          });
+          return { ok: true, taskId: task.grant.taskId };
+        },
+        close() { sessionClosed = true; },
+      };
+      const webrtcFake = {
+        async connect(o) { connectArg = o; return { ok: true, workerAddress: workerAddr, session }; },
+      };
+      /* Обёртка как в `app.js`: сама берёт ключ и epoch, подписывает
+       * НАСТОЯЩИМ `grant-sign`. */
+      const grantWrapper = {
+        async signGrant(a) {
+          return grantSignMod.signGrant({
+            modelId: a.modelId, modelHash: a.modelHash, maxTokens: a.maxTokens,
+            clientAddress: clientAddr, clientPubkey: rawPub.toString('hex'),
+            workerAddress: a.workerAddress, epoch: 10, privateKey: clientPair.privateKey,
+          });
+        },
+      };
+
+      const r = await submitMod.submitOverP2p({
+        prompt: 'через p2p', modelId: MODEL, tier: 'base',
+        deps: { webrtc: webrtcFake, grant: grantWrapper, settle: settleClient },
+        apiBase: base, fetchImpl: fetch,
+      });
+
+      ok('72.9 полный путь: задача выполнена и платёж записан (via p2p, 201)',
+        r.ok === true && r.via === 'p2p' && r.settled === true && r.status === 201,
+        { ok: r.ok, via: r.via, settled: r.settled, status: r.status, reason: r.reason });
+      ok('72.10 текст ответа воркера дошёл до клиента без искажений',
+        r.text === 'эхо:через p2p' && r.response === 'эхо:через p2p', r.text);
+      ok('72.11 чек в ответе — от ЛЕДЖЕРА и несёт транспорт p2p',
+        r.receipt && r.receipt.dispatchedVia === 'p2p'
+        && r.receipt.grantTaskId === (lastGrant && lastGrant.taskId),
+        r.receipt && { via: r.receipt.dispatchedVia, grantTaskId: r.receipt.grantTaskId });
+      ok('72.12 grantTaskId связывает ответ с правом на задачу',
+        Boolean(r.grantTaskId) && r.grantTaskId === (lastGrant && lastGrant.taskId), r.grantTaskId);
+
+      /* Главные два инварианта порядка. */
+      ok('72.13 modelHash в гранте взят ИЗ КАДРА моделей (не выдуман)',
+        lastGrant && lastGrant.modelHash === 'sha256:' + DIGEST, lastGrant && lastGrant.modelHash);
+      ok('72.14 кадры ушли в порядке models → task (грант после моделей)',
+        frames.join(',') === 'models,task', frames);
+      ok('72.15 грант выписан на того воркера, с кем открыт канал',
+        lastGrant && lastGrant.workerAddress === workerAddr, lastGrant && lastGrant.workerAddress);
+
+      /* `connect` ищет по СЕМЕЙСТВУ: воркер объявляет `qwen2.5-coder`, а
+       * не `qwen2.5-coder:1.5b`. Передать тег значило бы «не нашли». */
+      ok('72.16 connect вызывается по семейству модели, а не по тегу',
+        connectArg && connectArg.model === 'qwen2.5-coder', connectArg && connectArg.model);
+      ok('72.17 канал закрыт после задачи (одна задача — одно соединение)',
+        sessionClosed === true, sessionClosed);
+
+      const rAfter = await submitMod.submitOverP2p({
+        prompt: 'ещё раз', modelId: MODEL, tier: 'base',
+        deps: { webrtc: { async connect() { return { ok: false, error: 'NO_WORKER_FOUND' }; } }, grant: grantWrapper, settle: settleClient },
+        apiBase: base, fetchImpl: fetch,
+      });
+      ok('72.18 отказ канала возвращается машинным кодом (вызывающий уйдёт в HTTP)',
+        rAfter.ok === false && rAfter.reason === 'NO_WORKER_FOUND', rAfter);
+
+      fs.rmSync(path.dirname(nsPath), { recursive: true, force: true });
+    } finally {
+      srv72.stop();
+    }
+
+    /* ---- оболочка и вызов из app.js ---- */
+    const html72 = fs.readFileSync(path.join(__dirname, 'app', 'index.html'), 'utf8');
+    const subAt = html72.indexOf('/app/p2p-submit.js');
+    const appAt = html72.indexOf('/app/app.js"');
+    ok('72.19a index.html грузит p2p-submit.js', subAt > 0, 'есть');
+    ok('72.19b p2p-submit.js подключён ДО app.js',
+      subAt > 0 && appAt > 0 && subAt < appAt, { subAt, appAt });
+    const sw72 = fs.readFileSync(path.join(__dirname, 'app', 'sw.js'), 'utf8');
+    ok('72.20 p2p-submit.js в предзагрузке (офлайн не теряет P2P-путь)',
+      /'\/app\/p2p-submit\.js'/.test(sw72), 'в ASSETS');
+    const cacheV72 = (sw72.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1];
+    ok('72.21 кэш не ниже v50 (модуль доедет до клиента)',
+      Number(cacheV72) >= 50, cacheV72);
+
+    const app72 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    ok('72.22 app.js реально вызывает submitOverP2p (не только грузит модуль)',
+      /submitOverP2p\(/.test(app72), 'вызов есть');
+    ok('72.23 app.js не отправляет облачную модель в P2P (Tier 6 исключён)',
+      /function p2pPrecondition/.test(app72) && /CLOUD_MODEL/.test(app72),
+      'гейт есть');
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

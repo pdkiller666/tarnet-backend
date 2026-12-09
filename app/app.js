@@ -1829,6 +1829,53 @@ async function signInference({ clientAddress, prompt, tier, modelId }) {
   };
 }
 
+/* ---------- P2P-путь (2.30.0) ----------
+ *
+ * ЧТО ЗДЕСЬ РЕШАЕТСЯ. До 2.30.0 кнопка отправки всегда шла в `POST /inference`,
+ * а готовые `webrtc-client` / `grant-sign` / `settle-client` не вызывались
+ * вовсе. Склейка живёт в `/app/p2p-submit.js` (её гоняет тест §72), здесь —
+ * только предварительные условия и рендер.
+ *
+ * ПОЧЕМУ НЕ ПЫТАЕМСЯ ВСЕГДА. Соединение с полуживым воркером стоит до
+ * двадцати секунд (ICE 5 с + канал 12 с + сигналинг 20 с) ДО отката на HTTP.
+ * Платить эту задержку каждым вопросом ради редкого случая нельзя. Условие
+ * дешёвое и честное: в `/health` уже пришло `active_p2p_workers > 0` — значит
+ * канал задач у кого-то открыт. Ноль — P2P физически некуда идти, идём сразу
+ * в HTTP без задержки.
+ */
+function p2pPrecondition({ modelId, selectedTier, body }) {
+  if (!window.TarNetP2PSubmit || !window.TarNetWebRTC
+    || !window.TarNetGrant || !window.TarNetSettle) return { ok: false, reason: 'NO_MODULES' };
+  if (!IDENTITY?.privKey) return { ok: false, reason: 'NO_KEY' };
+  if (!modelId) return { ok: false, reason: 'NO_MODEL' };
+  if (selectedTier === 6) return { ok: false, reason: 'CLOUD_MODEL' };
+  if (body && body.swarm === true) return { ok: false, reason: 'SWARM' };
+  const ts = typeof selectedTier === 'number' ? selectedTier : null;
+  if (ts !== null && ts >= 6) return { ok: false, reason: 'CLOUD_MODEL' };
+  const h = (typeof lastHealth === 'object' && lastHealth) ? lastHealth : null;
+  if (!h || Number(h.active_p2p_workers) <= 0) return { ok: false, reason: 'NO_P2P_WORKERS' };
+  return { ok: true };
+}
+
+/* Один рендер ответа на оба транспорта.
+ *
+ * ЗАЧЕМ ФУНКЦИЯ. P2P и HTTP дают ответ разной формы, но показать его надо
+ * одинаково: текст, трасса, чек, кнопка «Повторить», сохранение в историю.
+ * Две копии этих вызовов разошлись бы на первой правке — ровно тот дефект
+ * «два пути разбора», который в проекте ловили весь год. */
+function renderAnswerInto(wrap, res, ms, promptText) {
+  if (Number(res.cashback_tar) > 0) addCashback(Number(res.cashback_tar));
+  renderBot(wrap, res.response || '(пустой ответ)');
+  /* Трасса идёт НАД текстом ответа: сначала «как это сделано», потом сам
+   * ответ. Вставляем перед .bubble, а не в конец — иначе блок уезжал бы под
+   * чек, и связь «эта плашка про этот ответ» терялась бы. */
+  const bubbleEl = wrap.querySelector('.bubble');
+  if (bubbleEl) wrap.insertBefore(traceBox(res, ms), bubbleEl);
+  wrap.appendChild(receiptBlock(res));
+  addActions(wrap, { role: 'bot', text: res.response || '', prompt: promptText });
+  syncSave('bot', res.response || '');
+}
+
 async function sendPrompt(prompt, opts = {}) {
   if (chatBusy) return;
   const text = String(prompt || '').trim();
@@ -1858,6 +1905,11 @@ async function sendPrompt(prompt, opts = {}) {
   }
 
   const thinking = bubble('bot', '…');
+
+  /* Причина P2P-отката для подсказки под полем. Живёт ВСЮ функцию, а не
+   * блок: объявление внутри блока было бы невидимо в ветке рендера ниже,
+   * и `p2pFallbackReason` стала бы глобальной записью в строгом режиме. */
+  let p2pFallbackReason = null;
 
   try {
     const body = {
@@ -2031,6 +2083,63 @@ async function sendPrompt(prompt, opts = {}) {
       noWallet = true;
     }
 
+    /* ===== P2P-путь (2.30.0) =====
+     * Порядок внутри `submitOverP2p` — канал → модели → грант → settle —
+     * продиктован контрактом: `modelHash` есть только у воркера, по каналу.
+     * Здесь мы только пробуем и, если не сложилось, ЧЕСТНО идём в HTTP. */
+    const pre = p2pPrecondition({ modelId, selectedTier, body });
+    if (pre.ok) {
+      const p2pT0 = performance.now();
+      let p2p = null;
+      try {
+        p2p = await window.TarNetP2PSubmit.submitOverP2p({
+          prompt: text,
+          modelId,
+          tier: 'base',
+          adapterId: body.adapterId,
+          paymentMethod: body.paymentMethod,
+          paymentMode: body.paymentMode,
+        });
+      } catch (e) {
+        p2p = { ok: false, reason: 'P2P_THREW', detail: String(e && e.message ? e.message : e) };
+      }
+
+      if (p2p && p2p.ok === true) {
+        const p2pMs = Math.round(performance.now() - p2pT0);
+        /* Форма, которую ждут `traceBox`/`receiptBlock`: текст, чек ЛЕДЖЕРА,
+         * разбивка денег и адрес воркера. `provider` не ставим намеренно —
+         * ответ пришёл от узла сети, а не из облака. */
+        const shaped = {
+          response: p2p.text,
+          receipt: p2p.receipt,
+          breakdown: p2p.breakdown,
+          workerAddress: p2p.workerAddress,
+          model: p2p.model,
+          dispatchedVia: 'p2p',
+          grantTaskId: p2p.grantTaskId,
+          cashback_tar: p2p.breakdown ? p2p.breakdown.cashbackTar : 0,
+          /* Плата не записалась (402/202): чек леджера пуст, и выдавать его за
+           * оплату нельзя. Причина видна в карточке чека. */
+          ...(p2p.settled === true ? {} : { reason: 'p2p_settle_not_committed' }),
+        };
+        renderAnswerInto(thinking, shaped, p2pMs, text);
+        if (p2p.settled !== true) {
+          $('chatHint').textContent = '⚠️ Ответ получен по P2P, но платёж не записан: '
+            + 'чек появится, когда работа наберёт порог или клиент пополнит баланс';
+        }
+        return;
+      }
+
+      /* Откат — ЯВНЫЙ. Причина уходит в консоль фиксированной строкой и в
+       * подсказку под полем: молчаливый переход на HTTP выдал бы HTTP-ответ
+       * за P2P-транспорт, а это ровно тот класс утверждений без
+       * доказательства, который проект ловит весь год. */
+      const why = (p2p && (p2p.reason || p2p.error)) || 'P2P_FAILED';
+      console.warn('[p2p] P2P path failed, using HTTP /inference', why,
+        (p2p && p2p.detail) || '');
+      p2pFallbackReason = why;
+    }
+
     /* Время меряем здесь, на клиенте, и только вокруг запроса. В теле
      * /inference поля длительности нет: подставить «420 мс» из макета значило
      * бы показать измерение, которого не было. */
@@ -2056,24 +2165,13 @@ async function sendPrompt(prompt, opts = {}) {
     }
     const elapsedMs = Math.round(performance.now() - t0);
 
-    /* Кэшбэк показываем из ответа сервера, а не пересчитываем на клиенте:
-     * арифметика денег должна иметь один источник истины. */
-    if (Number(res.cashback_tar) > 0) addCashback(Number(res.cashback_tar));
-
-    renderBot(thinking, res.response || '(пустой ответ)');
-
-    /* Трасса идёт НАД текстом ответа: сначала «как это сделано», потом сам
-     * ответ. Вставляем перед .bubble, а не в конец — иначе блок уезжал бы под
-     * чек, и связь «эта плашка про этот ответ» терялась бы. */
-    const bubbleEl = thinking.querySelector('.bubble');
-    if (bubbleEl) thinking.insertBefore(traceBox(res, elapsedMs), bubbleEl);
-
-    thinking.appendChild(receiptBlock(res));
-
-    /* Кнопка «Повторить» под ответом: промпт берём из запроса, а не из
-     * разметки — в тексте ответа промпта нет. */
-    addActions(thinking, { role: 'bot', text: res.response || '', prompt: text });
-    syncSave('bot', res.response || '');
+    /* Кэшбэк, трасса, чек, «Повторить» и сохранение — ОДНИМ путём для обоих
+     * транспортов. Копия этих вызовов разошлась бы с P2P-веткой на первой
+     * правке, и HTTP-ответ показывался бы иначе, чем P2P-ответ. */
+    renderAnswerInto(thinking, res, elapsedMs, text);
+    if (p2pFallbackReason) {
+      $('chatHint').textContent = `⚠️ P2P недоступен (${p2pFallbackReason}) — ответ получен через HTTP`;
+    }
 
     if (res.source === 'deterministic_fallback' || res.fallback_reason) {
       /* Причина приходит с сервера готовым кодом. Переводим только известные
