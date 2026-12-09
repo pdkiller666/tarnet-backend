@@ -11462,6 +11462,9 @@ async function runInference(req, res) {
               toolCalls: Array.isArray(w.toolCalls) ? w.toolCalls : [],
               emulated: false,
               workerTaskId: w.taskId,
+              /* Тот же перенос, что и в одиночной ветке: транспорт обязан
+               * доехать до чека и в роевом ответе. */
+              dispatchedVia: w.dispatchedVia || null,
             };
             /* Оплата — победителю, один раз. Это единственное место, где
              * адрес переписывается на фактического исполнителя. */
@@ -11573,6 +11576,11 @@ async function runInference(req, res) {
         toolCalls: Array.isArray(w.toolCalls) ? w.toolCalls : [],
         emulated: false,
         workerTaskId: w.taskId,
+        /* Транспорт доставки — из строки задачи ('ws' | 'p2p' | 'poll').
+         * Без переноса здесь он умирал на этом объекте, и чек выпускался
+         * без доказательства транспорта: в work_receipts.dispatchedVia
+         * оставался NULL у всех 812 чеков, хотя worker_tasks знал правду. */
+        dispatchedVia: w.dispatchedVia || null,
       };
       // Оплата уходит тому воркеру, который реально считал.
       if (w.workerAddress) workerAddress = w.workerAddress;
@@ -11822,6 +11830,12 @@ async function runInference(req, res) {
      * не передаёт вообще, и там проверка неприменима: сервер не отправлял
      * никакого промпта, сверять не с чем. */
     promptHashVerified: result.promptHashVerified === undefined ? null : result.promptHashVerified,
+    /* Транспорт, которым задача фактически ушла воркеру ('ws' | 'p2p' |
+     * 'poll'). Пишется в чек как доказательство: до этой версии поле
+     * заполнял только /p2p/settle, а HTTP-путь терял его по дороге, и по
+     * чеку нельзя было отличить P2P от WS. null — задача без воркера
+     * (шаблон/облако) или строка старше учёта. */
+    dispatchedVia: result.dispatchedVia || null,
     /* Оплата из внутреннего баланса TAR идёт по ставке 2% вместо 5%.
      *
      * Условие строгое: клиент назван, платёж проходит через его баланс, и

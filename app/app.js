@@ -2088,6 +2088,15 @@ async function sendPrompt(prompt, opts = {}) {
      * продиктован контрактом: `modelHash` есть только у воркера, по каналу.
      * Здесь мы только пробуем и, если не сложилось, ЧЕСТНО идём в HTTP. */
     const pre = p2pPrecondition({ modelId, selectedTier, body });
+    /* Причина отказа — В КОНСОЛЬ. Раньше этот выход был молчаливым: запрос
+     * уходил в HTTP, и «почему P2P не работает» приходилось выяснять по БД
+     * и догадкам. У второй ветки (submitOverP2p вернул ошибку) лог был, у
+     * этой — нет, хотя она срабатывает чаще: достаточно нуля в
+     * `active_p2p_workers` или отсутствующего модуля. Диагностика без
+     * доказательства — то же гадание, только с другой стороны. */
+    if (!pre.ok) {
+      console.warn('[p2p] precondition failed:', pre.reason);
+    }
     if (pre.ok) {
       const p2pT0 = performance.now();
       let p2p = null;

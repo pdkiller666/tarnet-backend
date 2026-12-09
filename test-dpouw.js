@@ -8637,11 +8637,41 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
             encryptedResponse: enc43,
             model: 'test-model-43',
             source: 'live_llm',
-            tokensGenerated: 4,
-            usage: { total_tokens: 4 },
+            /* 60, а не 4: чек выпускается только на объём выше порога
+             * (`receiptThreshold('base')` = 50 по `MIN_RECEIPT_TOKENS`).
+             * С 4 токенами работа ушла бы в `pending_work`, чека бы не было
+             * вовсе, и проверка транспорта на чеке ниже молчала бы зелёным
+             * по причине «чека нет» — то есть не проверяла бы ничего. */
+            tokensGenerated: 60,
+            usage: { total_tokens: 60 },
           }));
         }
-        await inf43.catch(() => null);
+        const ans43 = await inf43.catch(() => null);
+
+        /* --- 43.6d–43.6f: транспорт доезжает до ЧЕКА, а не только до
+         * ответа (2.29.38).
+         *
+         * Почему это отдельная проверка. До 2.29.38 `worker_tasks.dispatchedVia`
+         * знал правду ('ws'), а `work_receipts.dispatchedVia` был NULL у всех
+         * 812 чеков: HTTP-путь терял поле между resolve задачи и `recordWork`.
+         * По чеку нельзя было доказать, каким транспортом доставлена работа,
+         * а чек — единственный документ, который переживает логи. Проверка
+         * трёхсторонняя (ответ, строка задачи, чек): одно совпадение
+         * зеленело бы и на константе, вписанной в одно место. */
+        ok('43.6d ответ /inference называет транспорт ws',
+          ans43 && ans43.body && ans43.body.dispatched_via === 'ws',
+          { got: ans43 && ans43.body ? ans43.body.dispatched_via : 'нет ответа' });
+        ok('43.6e чек WS-задачи несёт dispatchedVia="ws" (а не NULL)',
+          Boolean(ans43 && ans43.body && ans43.body.receipt)
+            && ans43.body.receipt.dispatchedVia === 'ws',
+          ans43 && ans43.body && ans43.body.receipt
+            ? { via: ans43.body.receipt.dispatchedVia, seq: ans43.body.receipt.seq }
+            : 'чека нет — проверка не выполнена');
+        ok('43.6f чек не придумывает grantTaskId: HTTP-путь гранта не имеет',
+          Boolean(ans43 && ans43.body && ans43.body.receipt)
+            && ans43.body.receipt.grantTaskId === null,
+          ans43 && ans43.body && ans43.body.receipt
+            ? ans43.body.receipt.grantTaskId : 'чека нет');
 
         /* --- 43.7: TOFU. Второй ключ на тот же адрес обязан быть отвергнут.
          * Это единственное, что мешает подключиться «за» чужой адрес. --- */
