@@ -23,16 +23,9 @@ set -uo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BRANCH="main"
 REPO_SLUG="pdkiller666/tarnet-backend"
-# Путь к GitHub-креденшелам — только из окружения или поиском по каталогу.
-#
-# Был жёсткий путь с `ghp_...` в имени каталога — то есть часть идентификатора
-# ключа в исходнике. Тот же класс дефекта, что в verify.sh.
-GH_CREDS="${TARNET_GH_CREDS:-}"
-if [ -z "$GH_CREDS" ]; then
-  for _c in "$HOME"/.openclaw/credentials/github/personal/*/hosts.yml; do
-    [ -r "$_c" ] && { GH_CREDS="$_c"; break; }
-  done
-fi
+# Креды GitHub выбираются ниже, в шаге 0: с явным порядком и проверкой
+# `GET /user` до пуша. Здесь только имя переменной.
+GH_CREDS=""
 VPS="${TARNET_VPS:-root@193.57.139.10}"
 # Ключ: по умолчанию — тот, что авторизован на ТЕКУЩЕМ хосте (после переезда 24.11).
 # `tarnet_vps` остался от старой VDSina 195.63.131.172: она с 24.11 не отвечает,
@@ -77,6 +70,84 @@ info() { printf '\n== %s\n' "$*"; }
 warn() { printf '\033[33m⚠️  %s\033[0m\n' "$*"; }
 mask() { sed -e "s|${TOKEN:-__none__}|<token>|g"; }
 die()  { printf '\nПРОВАЛ: %s\n' "$*" >&2; exit 1; }
+
+# ---------- 0. GitHub-креды: явный порядок и живой токен ----------
+#
+# ПОЧЕМУ ЯВНЫЙ ПОРЯДОК И ПРОВЕРКА ДО ПУША. На машине живут два профиля:
+# personal/pdkiller666 (рабочий) и system/<id> (мёртвый OAuth-токен `gho_`,
+# `GET /user` → 401). При этом $GH_CONFIG_DIR и $GH_TOKEN указывают на второй.
+# 09.12.2026 деплой встал на пуше с «Invalid username or token»: до пуша токен
+# никто не проверял, и мёртвый профиль выглядел рабочим до ответа git.
+# Класс дефекта тот же, что «SKIP — дыра, а не зелёный»: неизвестное состояние
+# выдавало себя за исправное.
+#
+# Порядок выбора:
+#   1) TARNET_GH_CREDS — задан явно: берём ТОЛЬКО его, без запасных вариантов;
+#   2) personal/*/hosts.yml — штатный профиль;
+#   3) system/*/hosts.yml — только если личный не прошёл проверку.
+# Каждый кандидат обязан ответить на `GET /user` кодом 200 ДО коммита и пуша.
+# Мёртвый профиль пропускается с предупреждением (имя каталога маскируется),
+# а если не прошёл никто — падаем здесь, а не после отправки на GitHub.
+#
+# Значение токена не печатается нигде: только длина и логин из ответа API.
+GH_CODE=""
+GH_LOGIN_OUT=""
+gh_token_of() { grep -m1 '^  oauth_token:' "$1" | sed 's/^  oauth_token: *//' | tr -d '"' | tr -d ' '; }
+# Результат кладётся в GH_LOGIN_OUT, а не в stdout: вызов через `$(...)`
+# выполнялся бы в подоболочке, и GH_CODE оставался пустым в сообщении об отказе.
+gh_creds_login() { # $1=file; 0 — жив, login в GH_LOGIN_OUT, иначе причина в GH_CODE
+  local tok body
+  tok=$(gh_token_of "$1")
+  [ ${#tok} -ge 20 ] || { GH_CODE="короткий токен"; return 1; }
+  body=$(mktemp)
+  GH_CODE=$(curl -sS -o "$body" -w '%{http_code}' --max-time 20 \
+              -H "Authorization: Bearer $tok" https://api.github.com/user 2>/dev/null || echo 000)
+  if [ "$GH_CODE" = "200" ]; then
+    GH_LOGIN_OUT=$(sed -n 's/.*"login": *"\([^"]*\)".*/\1/p' "$body" | head -1)
+    rm -f "$body"; return 0
+  fi
+  rm -f "$body"; return 1
+}
+gh_profile_name() { printf '%s' "${1#$HOME/.openclaw/credentials/github/}" \
+                      | sed -E 's#(gh[pousr]_)[A-Za-z0-9]+#\1***#'; }
+
+GH_LOGIN=""
+GH_SKIPPED=""
+if [ -n "${TARNET_GH_CREDS:-}" ]; then
+  [ -r "$TARNET_GH_CREDS" ] || die "TARNET_GH_CREDS=$TARNET_GH_CREDS не читается"
+  if ! gh_creds_login "$TARNET_GH_CREDS"; then
+    die "TARNET_GH_CREDS указывает на мёртвый токен: $(gh_profile_name "$TARNET_GH_CREDS") → GET /user HTTP $GH_CODE
+Обнови профиль (Settings → Agents → Tools) или укажи другой файл. Запасных вариантов нет: выбор был явным."
+  fi
+  GH_CREDS="$TARNET_GH_CREDS"
+  GH_LOGIN="$GH_LOGIN_OUT"
+else
+  for _c in "$HOME"/.openclaw/credentials/github/personal/*/hosts.yml \
+            "$HOME"/.openclaw/credentials/github/system/*/hosts.yml; do
+    [ -r "$_c" ] || continue
+    if gh_creds_login "$_c"; then
+      GH_CREDS="$_c"
+      GH_LOGIN="$GH_LOGIN_OUT"
+      break
+    fi
+    GH_SKIPPED="$GH_SKIPPED $(gh_profile_name "$_c")=HTTP:$GH_CODE"
+    GH_LOGIN=""
+  done
+  [ -n "$GH_CREDS" ] || die "нет живого GitHub-токена: проверка GET /user не прошла ни у одного профиля.
+  Проверено:${GH_SKIPPED:- ни одного hosts.yml в personal/* и system/*}
+  Лечение: переавторизуй профиль в Settings → Agents → Tools или задай TARNET_GH_CREDS=<живой hosts.yml>."
+  [ -z "$GH_SKIPPED" ] || warn "пропущены мёртвые профили:$GH_SKIPPED"
+fi
+printf 'GitHub-креды: %s (login %s, GET /user 200)\n' "$(gh_profile_name "$GH_CREDS")" "$GH_LOGIN"
+
+# TARNET_PREFLIGHT_ONLY=1 — остановиться здесь: креды проверены, ничего не
+# коммитится и не пушится. Нужен, чтобы проверять выбор токена без деплоя
+# (у deploy.sh нет и не должно быть --dry-run: флаг однажды стал сообщением
+# коммита и раскатал тестовое дерево, см. отказ выше).
+if [ "${TARNET_PREFLIGHT_ONLY:-0}" = "1" ]; then
+  info "preflight: креды живые, дальше не иду (TARNET_PREFLIGHT_ONLY=1)"
+  exit 0
+fi
 
 # ---------- 1. дерево и ветка ----------
 cd "$REPO_DIR" || die "нет каталога $REPO_DIR"

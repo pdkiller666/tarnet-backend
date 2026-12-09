@@ -31,9 +31,26 @@ GH_CREDS="${TARNET_GH_CREDS:-}"
 # Если переменная не задана — ищем файл глобом, не называя идентификатор
 # ключа в исходнике. Смысл тот же (скрипт работает на этой машине), но в
 # репозитории больше нет имени каталога с `ghp_...`.
+#
+# Кандидат проверяется `GET /user` ДО сверки HEAD (2.29.38). Раньше брался
+# первый читаемый файл: на этой машине первым был personal, но мёртвый
+# system-профиль (`gho_`, 401) лежал рядом и от проверки не отличался —
+# мёртвый токен давал ту же пустоту, что «сети нет», и лечился вручную.
+gh_token_alive() { # $1=file; печатает код HTTP для GET /user
+  local tok
+  tok=$(grep -m1 '^  oauth_token:' "$1" | sed 's/^  oauth_token: *//' | tr -d '"' | tr -d ' ')
+  [ ${#tok} -ge 20 ] || { printf 'короткий токен'; return; }
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+       -H "Authorization: Bearer $tok" https://api.github.com/user 2>/dev/null || printf '000'
+}
+GH_DEAD=""
 if [ -z "$GH_CREDS" ]; then
-  for _c in "$HOME"/.openclaw/credentials/github/personal/*/hosts.yml; do
-    [ -r "$_c" ] && { GH_CREDS="$_c"; break; }
+  for _c in "$HOME"/.openclaw/credentials/github/personal/*/hosts.yml \
+            "$HOME"/.openclaw/credentials/github/system/*/hosts.yml; do
+    [ -r "$_c" ] || continue
+    _code=$(gh_token_alive "$_c")
+    if [ "$_code" = "200" ]; then GH_CREDS="$_c"; break; fi
+    GH_DEAD="$GH_DEAD $(printf '%s' "${_c#"$HOME"/.openclaw/credentials/github/}" | sed -E 's#(gh[pousr]_)[A-Za-z0-9]+#\1***#')=HTTP:$_code"
   done
 fi
 VPS="${TARNET_VPS:-root@193.57.139.10}"
@@ -323,7 +340,13 @@ fi
 
 if [ -z "$GH_HEAD" ]; then
   if [ -z "$GH_CREDS" ]; then
-    skip "GitHub HEAD" "нет файла креденшелов — задайте TARNET_GH_CREDS"
+    if [ -n "$GH_DEAD" ]; then
+      # Мёртвый профиль — не «нет окружения»: это поломка, которую надо видеть
+      # красной строкой, а не пропуском. SKIP здесь скрыл бы причину.
+      no "GitHub HEAD" "ни один профиль не прошёл GET /user:$GH_DEAD"
+    else
+      skip "GitHub HEAD" "нет файла креденшелов — задайте TARNET_GH_CREDS"
+    fi
   else
     no "GitHub HEAD" "не прочитал (токен есть, но сеть/ответ пусты)"
   fi
