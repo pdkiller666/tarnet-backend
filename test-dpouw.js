@@ -13478,6 +13478,327 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       'cloudErr.code → askFallback');
   }
 
+  /* ===== 71. P2P-постоплата: канал → /p2p/settle → платёж и откат =====
+   *
+   * ЧТО ЗАКРЫВАЕТ ЭТА СЕКЦИЯ. P2P-путь впервые становится ЗАВЕРШЁННЫМ
+   * сценарием: браузер собирает грант, отправляет задачу воркеру по
+   * DataChannel, получает подписанный чек, предъявляет его серверу и
+   * ПОЛУЧАЕТ начисление. До 2.29.36 серверного маршрута приёмки не было:
+   * работа доходила до воркера, а заработок оседал нигде — это и держало
+   * пункт 5 Этапа 10 («без POST /inference») незакрытым.
+   *
+   * ЗАЧЕМ ЦЕЛИКОМ. Проверки идут по РЕАЛЬНОМУ коду: настоящий
+   * `createTaskHandler` (тот же, что в воркере) исполняет подписанный грант
+   * и отдаёт чек; настоящий `runTask` клиентского модуля гоняет его через
+   * фейковый канал и настоящий `POST /p2p/settle` на изолированном сервере.
+   * Строка в файле доказывала бы только, что текст на месте, — ровно тот
+   * класс «зелено, потому что не проверяли», который мы ловим весь проект.
+   *
+   * ПОЧЕМУ СВОЙ СЕРВЕР. Ниже проверяется и УСПЕШНЫЙ платёж, и ЧЕСТНЫЙ 402
+   * при нехватке денег. Стенд приёмки поднят с `TARNET_REQUIRE_PAYMENT=0`
+   * (там проверяется арифметика, а не платёжеспособность), поэтому
+   * обеднение клиента на нём ничего бы не доказало. Здесь сервер строгий и
+   * со своей БД: settle пишет деньги, и общая БД исказила бы conservation
+   * соседних секций. */
+  section('71. P2P-постоплата: канал → /p2p/settle → платёж и откат');
+  {
+    const nodeCrypto = require('crypto');
+    const tg = await import('./p2p-node/task-grant.js');
+    const th = await import('./p2p-node/task-handler.js');
+    const settleClient = require('./app/settle-client.js');
+    const jcsRoot = require('./jcs.js');
+
+    const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+    /* Публичный ключ Ed25519 — SPKI-DER = префикс 12 байт + 32 сырых байта.
+     * Префикс ДРУГОЙ, чем у приватного PKCS8: спутать их — значит собрать
+     * невалидный KeyObject (так первый прогон §71 и упал на `options.format`). */
+    const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+    const mkKey = () => {
+      const seed = nodeCrypto.randomBytes(32);
+      const priv = nodeCrypto.createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, seed]), format: 'der', type: 'pkcs8' });
+      const spki = nodeCrypto.createPublicKey(priv).export({ format: 'der', type: 'spki' });
+      return { seed, priv, pub: spki.subarray(spki.length - 32) };
+    };
+    const pemOf = (rawPub) => tg.ed25519PublicKeyFromRaw(rawPub).export({ format: 'pem', type: 'spki' });
+
+    const MODEL = 'qwen2.5-coder:1.5b';
+    const DIGEST = 'a'.repeat(64);
+    const models = async () => [{ name: MODEL, digest: 'sha256:' + DIGEST }];
+
+    const srv = await spawnServer({ TARNET_REQUIRE_PAYMENT: '1' });
+    try {
+      const base = srv.base;
+
+      /* Воркер и клиент — РАЗНЫЕ кошельки: самоплата запрещена ядром, и
+       * проверка на ней — не эта секция. Здесь она была бы ложной. */
+      const workerKp = mkKey();
+      const workerAddr = tg.addressFromPublicKey(workerKp.pub);
+      const clientKp = mkKey();
+      const clientPubHex = clientKp.pub.toString('hex');
+      const wal = await apiAt(base, '/wallet', 'POST', { publicKeyPem: pemOf(clientKp.pub) });
+      const clientAddr = wal.body && wal.body.address;
+      ok('71.0 адрес клиента выведен из ключа и совпадает с ключом гранта',
+        wal.status === 200 && tg.addressFromPublicKey(clientKp.pub) === clientAddr,
+        { status: wal.status, clientAddr });
+
+      /* Ключ воркера привязываем ЧЕРЕЗ СЕРВЕР (`/worker/handshake`): settle
+       * берёт ключ чека из `ws_worker_auth`, и без привязки получился бы 403
+       * DEVICE_KEY_UNKNOWN — правильный отказ, но тогда проверялся бы он, а
+       * не платёж. */
+      const wts = Date.now();
+      const wsig = nodeCrypto.sign(null, Buffer.from(`TARNET_WORKER_POLL:${workerAddr}:${wts}`, 'utf8'), workerKp.priv).toString('base64');
+      const hs = await apiAt(base, '/worker/handshake', 'POST', {
+        pubkey: workerKp.pub.toString('hex'), timestamp: wts, signature: wsig, claimedAddress: workerAddr,
+      });
+      ok('71.1 ключ воркера привязан к адресу (settle сможет проверить чек)',
+        hs.status === 200 && hs.body.ok === true, hs.body);
+      await apiAt(base, '/node', 'POST', { address: workerAddr, stake: 30000, reputation: 0.8 });
+      /* Клиенту даём деньги: без них строгий сервер ответит 402 — это
+       * проверяется отдельно (71.12), а успешный путь обязан платить. */
+      await apiAt(base, '/faucet/claim', 'POST', { address: clientAddr });
+
+      const buildGrantFor = (priv, pubHex, over = {}) => {
+        const g = {
+          version: tg.GRANT_VERSION,
+          taskId: '0x' + nodeCrypto.randomBytes(16).toString('hex'),
+          modelId: MODEL, modelHash: 'sha256:' + DIGEST, maxTokens: 256,
+          clientAddress: tg.addressFromPublicKey(Buffer.from(pubHex, 'hex')),
+          clientPubkey: pubHex,
+          workerAddress: workerAddr, epoch: 10, timestamp: Date.now(),
+          nonce: '0x' + nodeCrypto.randomBytes(8).toString('hex'),
+          ...over,
+        };
+        g.signature = tg.signGrant(g, priv);
+        return g;
+      };
+      const mkGrant = (over = {}) => buildGrantFor(clientKp.priv, clientPubHex, over);
+
+      /* Реальный обработчик воркера — тот же код, что в `task-handler.js`.
+       * `completion_tokens: 512` — сырой объём работы, который воркер и
+       * обязан объявить; денег он не считает. */
+      const nsPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-tg71-')), 'ns.json');
+      const store = new tg.NonceStore({ file: nsPath });
+      const handler = th.createTaskHandler({
+        store, models,
+        execute: async (t) => ({ ok: true, payload: { response: 'эхо:' + t.prompt }, usage: { completion_tokens: 64 } }),
+        seed: workerKp.seed, workerAddress: workerAddr,
+      });
+
+      /* ---------- объём работы входит в подпись чека ---------- */
+      const g1 = mkGrant();
+      const frame = JSON.parse(await handler(JSON.stringify({ type: 'task', grant: g1, prompt: 'привет мир' })));
+      ok('71.2 чек несёт объём (tokens) и хеш ответа, а не только cwu:0',
+        frame.type === 'result' && frame.receipt && frame.receipt.tokens === 64
+          && /^[0-9a-f]{64}$/.test(String(frame.receipt.responseHash))
+          && frame.receipt.cwu === 0,
+        frame.receipt && { tokens: frame.receipt.tokens, cwu: frame.receipt.cwu });
+
+      const { signature: _drop71, ...receiptBody71 } = frame.receipt;
+      const sigGood = nodeCrypto.verify(null,
+        Buffer.from(jcsRoot.stringify(receiptBody71), 'utf8'),
+        tg.ed25519PublicKeyFromRaw(workerKp.pub), Buffer.from(frame.receipt.signature, 'base64'));
+      const sigTampered = nodeCrypto.verify(null,
+        Buffer.from(jcsRoot.stringify(Object.assign({}, receiptBody71, { tokens: 999999 })), 'utf8'),
+        tg.ed25519PublicKeyFromRaw(workerKp.pub), Buffer.from(frame.receipt.signature, 'base64'));
+      ok('71.3 объём входит в подпись чека (подмена tokens её ломает)',
+        sigGood === true && sigTampered === false, { sigGood, sigTampered });
+
+      /* ---------- прямой settle: серверная приёмка ---------- */
+      const validBody = settleClient.buildSettleBody({ grant: g1, receipt: frame.receipt, text: frame.text, tier: 'base' });
+      ok('71.4 тело settle собрано клиентским модулем и несёт ответ',
+        validBody.grant === g1 && validBody.receipt === frame.receipt
+          && validBody.response === frame.text && validBody.tier === 'base',
+        { keys: Object.keys(validBody) });
+
+      /* Чек подделан — сервер обязан отвергнуть по подписи, ДО денег. */
+      const tamperRes = await apiAt(base, '/p2p/settle', 'POST', Object.assign({}, validBody,
+        { receipt: Object.assign({}, frame.receipt, { tokens: 999999 }) }));
+      ok('71.5 подделанный объём в чеке → 401 receipt_signature_invalid',
+        tamperRes.status === 401 && tamperRes.body.error === 'receipt_signature_invalid',
+        { status: tamperRes.status, error: tamperRes.body.error });
+
+      /* Ответ подменён: хеш не сойдётся с responseHash чека. */
+      const respRes = await apiAt(base, '/p2p/settle', 'POST', Object.assign({}, validBody,
+        { response: frame.text + ' (подмена)' }));
+      ok('71.6 чужой ответ к чеку → 422 response_hash_mismatch',
+        respRes.status === 422 && respRes.body.error === 'response_hash_mismatch',
+        { status: respRes.status, error: respRes.body.error });
+
+      /* Грант: подпись/привязка к воркеру проверяются ДО чека. */
+      const otherWorkerAddr = tg.addressFromPublicKey(mkKey().pub);
+      const grantWrongWorker = buildGrantFor(clientKp.priv, clientPubHex, { workerAddress: otherWorkerAddr });
+      const gw = await apiAt(base, '/p2p/settle', 'POST', Object.assign({}, validBody, { grant: grantWrongWorker }));
+      ok('71.7 грант на чужого воркера → 401 grant_rejected/E_WORKER_MISMATCH',
+        gw.status === 401 && gw.body.error === 'grant_rejected' && gw.body.code === 'E_WORKER_MISMATCH',
+        { status: gw.status, code: gw.body.code });
+
+      const grantExpired = mkGrant({ timestamp: Date.now() - tg.GRANT_MAX_SKEW_MS - 60000 });
+      const ge = await apiAt(base, '/p2p/settle', 'POST', Object.assign({}, validBody, { grant: grantExpired }));
+      ok('71.8 просроченный грант → 408 grant_rejected/E_WINDOW',
+        ge.status === 408 && ge.body.code === 'E_WINDOW', { status: ge.status, code: ge.body.code });
+
+      /* Объём выше гранта: воркер заявил больше, чем разрешало право. Грант
+       * с потолком МЕНЬШЕ объёма воркера (64) — ровно этот случай. */
+      const gCap = mkGrant({ maxTokens: 32 });
+      const frameCap = JSON.parse(await handler(JSON.stringify({ type: 'task', grant: gCap, prompt: 'много' })));
+      const capRes = await apiAt(base, '/p2p/settle', 'POST',
+        settleClient.buildSettleBody({ grant: gCap, receipt: frameCap.receipt, text: frameCap.text, tier: 'base' }));
+      ok('71.9 токенов больше, чем в гранте → 422 receipt_tokens_above_grant',
+        capRes.status === 422 && capRes.body.error === 'receipt_tokens_above_grant',
+        { status: capRes.status, error: capRes.body.error });
+
+      /* ---------- успешный платёж ---------- */
+      const okRes = await apiAt(base, '/p2p/settle', 'POST', validBody);
+      ok('71.10 валидная приёмка → 201, платёж записан, транспорт p2p',
+        okRes.status === 201 && okRes.body.dispatchedVia === 'p2p'
+          && okRes.body.actionId === g1.taskId
+          && okRes.body.receipt && okRes.body.receipt.dispatchedVia === 'p2p'
+          && okRes.body.receipt.grantTaskId === g1.taskId,
+        { status: okRes.status, dispatchedVia: okRes.body.dispatchedVia, grantTaskId: okRes.body.receipt && okRes.body.receipt.grantTaskId });
+      ok('71.11 транспорт виден на самом чеке (не только на строке задачи)',
+        okRes.body.cumulative_receipt && okRes.body.cumulative_receipt.dispatchedVia === 'p2p',
+        okRes.body.cumulative_receipt && okRes.body.cumulative_receipt.dispatchedVia);
+
+      /* Повтор той же приёмки — идемпотентность по actionId=taskId. */
+      const dupRes = await apiAt(base, '/p2p/settle', 'POST', validBody);
+      ok('71.12 повтор settle идемпотентен (200 duplicate, не второй платёж)',
+        dupRes.status === 200 && dupRes.body.duplicate === true && dupRes.body.actionId === g1.taskId,
+        { status: dupRes.status, duplicate: dupRes.body.duplicate });
+
+      /* ---------- клиентский модуль целиком, через фейковый канал ---------- */
+      const makeChannel = () => {
+        const listeners = [];
+        return {
+          readyState: 'open',
+          addEventListener: (t, fn) => { if (t === 'message') listeners.push(fn); },
+          removeEventListener: (t, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+          __emit: (payload) => { const ev = { data: JSON.stringify(payload) }; listeners.slice().forEach((fn) => fn(ev)); },
+        };
+      };
+      const makeSession = (channel, silent) => ({
+        channel,
+        sendTask(task) {
+          if (channel.readyState !== 'open') return { ok: false, error: 'CHANNEL_CLOSED' };
+          if (!silent) {
+            Promise.resolve().then(async () => {
+              const raw = await handler(JSON.stringify({ type: 'task', grant: task.grant, prompt: task.prompt }));
+              channel.__emit(JSON.parse(raw));
+            });
+          }
+          return { ok: true, taskId: task.grant.taskId };
+        },
+      });
+
+      const g2 = mkGrant();
+      const res2 = await settleClient.runTask({
+        session: makeSession(makeChannel()), grant: g2, prompt: 'через канал', tier: 'base',
+        apiBase: base, fetchImpl: fetch,
+      });
+      ok('71.13 клиент: канал → чек → settle → платёж записан (via p2p, 201)',
+        res2.ok === true && res2.via === 'p2p' && res2.settled === true && res2.status === 201
+          && res2.text === 'эхо:через канал' && res2.actionId === g2.taskId,
+        { via: res2.via, settled: res2.settled, status: res2.status, text: res2.text });
+
+      /* Нет денег: строгий сервер отвечает 402, но ответ воркера НЕ теряется,
+       * и «settled» честно false — это не «всё сработало». */
+      const poorKp = mkKey();
+      const poorWal = await apiAt(base, '/wallet', 'POST', { publicKeyPem: pemOf(poorKp.pub) });
+      const g3 = buildGrantFor(poorKp.priv, poorKp.pub.toString('hex'), {});
+      const poorRes = await settleClient.runTask({
+        session: makeSession(makeChannel()), grant: g3, prompt: 'без денег', tier: 'base',
+        apiBase: base, fetchImpl: fetch,
+      });
+      ok('71.14 нет денег у клиента → ответ есть, но settled:false и 402',
+        poorRes.ok === true && poorRes.via === 'p2p' && poorRes.settled === false
+          && poorRes.status === 402 && poorRes.text === 'эхо:без денег',
+        { status: poorRes.status, settled: poorRes.settled, text: poorRes.text });
+      ok('71.14b кошелёк-клиент создан сервером из ключа', poorWal.status === 200, poorWal.status);
+
+      /* ---------- откат: явный, с причиной, а не молчаливый ---------- */
+      /* Заглушка HTTP-пути: откат проверяется ВМЕСТЕ с тем, что он реально
+       * доводит запрос до `/inference`, а не просто возвращает код причины.
+       * Без заглушки модуль честно отвечает `NO_HTTP_FALLBACK` — это тоже
+       * проверяется (71.17b), но здесь нужен исполненный откат. */
+      const httpStub = { calls: 0, async run(reason) { this.calls++; return { ok: true, reason }; } };
+      const resNoSession = await settleClient.runTask({
+        session: null, grant: mkGrant(), prompt: 'x', apiBase: base, fetchImpl: fetch,
+        httpFallback: (reason) => httpStub.run(reason),
+      });
+      ok('71.15 нет канала → откат на HTTP с reason NO_SESSION',
+        resNoSession.ok === true && resNoSession.via === 'http'
+          && resNoSession.reason === 'NO_SESSION',
+        { via: resNoSession.via, reason: resNoSession.reason });
+
+      const resTimeout = await settleClient.runTask({
+        session: makeSession(makeChannel(), /* silent */ true), grant: mkGrant(), prompt: 'x',
+        apiBase: base, fetchImpl: fetch, timeoutMs: 80,
+        httpFallback: (reason) => httpStub.run(reason),
+      });
+      ok('71.16 воркер молчит → откат с reason TASK_TIMEOUT',
+        resTimeout.ok === true && resTimeout.via === 'http' && resTimeout.reason === 'TASK_TIMEOUT',
+        { via: resTimeout.via, reason: resTimeout.reason });
+
+      /* Канал закрыт — отдельный код причины, а не тот же NO_SESSION:
+       * человек по `reason` понимает, лечить ли транспорт или ждать воркера. */
+      const closedChannel = makeChannel();
+      closedChannel.readyState = 'closed';
+      const resClosed = await settleClient.runTask({
+        session: { channel: closedChannel, sendTask: () => ({ ok: false, error: 'CHANNEL_CLOSED' }) },
+        grant: mkGrant(), prompt: 'x', apiBase: base, fetchImpl: fetch,
+        httpFallback: (reason) => httpStub.run(reason),
+      });
+      ok('71.15b закрытый канал → откат с reason CHANNEL_NOT_OPEN',
+        resClosed.ok === true && resClosed.via === 'http' && resClosed.reason === 'CHANNEL_NOT_OPEN',
+        { via: resClosed.via, reason: resClosed.reason });
+
+      /* Откат без заглушки не притворяется успешным: ok:false и явная
+       * причина NO_HTTP_FALLBACK. Это граница честности модуля — откат
+       * обязан сказать, что HTTP-пути нет, а не выдать себя за него. */
+      const resNoStub = await settleClient.runTask({
+        session: null, grant: mkGrant(), prompt: 'x', apiBase: base, fetchImpl: fetch,
+      });
+      ok('71.17b откат без httpFallback честно возвращает NO_HTTP_FALLBACK',
+        resNoStub.ok === false && resNoStub.via === 'http' && resNoStub.error === 'NO_HTTP_FALLBACK'
+          && resNoStub.reason === 'NO_SESSION',
+        { ok: resNoStub.ok, error: resNoStub.error, reason: resNoStub.reason });
+      /* Три сбоя выше (NO_SESSION, TASK_TIMEOUT, CHANNEL_NOT_OPEN) — три
+       * вызова заглушки: откат исполняется на каждой ветке, а не только
+       * на первой. 71.17b идёт БЕЗ заглушки и счёт не двигает. */
+      ok('71.17c заглушка отката вызвана при каждом сбое канала',
+        httpStub.calls === 3, { calls: httpStub.calls });
+
+      let fallbackCalled = 0;
+      const resCb = await settleClient.runTask({
+        session: null, grant: mkGrant(), prompt: 'x', apiBase: base, fetchImpl: fetch,
+        httpFallback: async () => { fallbackCalled++; return { ok: true }; },
+      });
+      ok('71.17 откат вызывает httpFallback (HTTP-путь не теряется)',
+        fallbackCalled === 1 && resCb.fallback && resCb.fallback.ok === true,
+        { fallbackCalled });
+      ok('71.18 строка отката фиксирована (её ищет человек в консоли)',
+        settleClient.FALLBACK_NOTE === '[settle] P2P postpaid unavailable, using HTTP /inference',
+        settleClient.FALLBACK_NOTE);
+
+      /* ---------- оболочка доставляет модуль ---------- */
+      const html71 = fs.readFileSync(path.join(__dirname, 'app', 'index.html'), 'utf8');
+      const settleAt = html71.indexOf('/app/settle-client.js');
+      const appAt71 = html71.indexOf('/app/app.js"');
+      ok('71.19a index.html грузит settle-client.js', settleAt > 0, 'есть');
+      ok('71.19b settle-client.js подключён ДО app.js',
+        settleAt > 0 && appAt71 > 0 && settleAt < appAt71, { settleAt, appAt71 });
+      const sw71 = fs.readFileSync(path.join(__dirname, 'app', 'sw.js'), 'utf8');
+      const cacheV71 = (sw71.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1];
+      ok('71.19c settle-client.js в предзагрузке (офлайн не теряет приёмку)',
+        /'\/app\/settle-client\.js'/.test(sw71), 'в ASSETS');
+      ok('71.19d кэш не ниже v49 (модуль доедет до клиента)',
+        Number(cacheV71) >= 49, cacheV71);
+
+      fs.rmSync(path.dirname(nsPath), { recursive: true, force: true });
+    } finally {
+      srv.stop();
+    }
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

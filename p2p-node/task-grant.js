@@ -313,7 +313,8 @@ export function verifyGrant(grant, {  store = null,
   now = Date.now(),
   maxTokensLimit = DEFAULT_MAX_TOKENS_PER_TASK,
   models = null,
-  workerAddress = null
+  workerAddress = null,
+  skipModelCheck = false
 } = {}) {
   const fail = (code, reason) => ({
     ok: false,
@@ -386,18 +387,30 @@ export function verifyGrant(grant, {  store = null,
   }
 
   /* 7. Модель и её дайджест. Пропуск «на веру» превратил бы защиту в её
-   * отсутствие — худший вариант, чем честное отсутствие защиты. */
+   * отсутствие — худший вариант, чем честное отсутствие защиты.
+   *
+   * `skipModelCheck` (2.29.36) — для СЕРВЕРНОЙ приёмки P2P-постоплаты
+   * (`POST /p2p/settle`). Дайджест модели — свойство МАШИНЫ ВОРКЕРА: список
+   * установленных моделей есть только у неё, и проверяет его воркер при
+   * приёме задачи (`task-handler.js`). Серверу этот список недоступен;
+   * принять его из тела запроса значило бы сверить грант с его же копией,
+   * то есть изобразить проверку. Поэтому на приёмке пропускается РОВНО этот
+   * пункт: подпись клиента, привязка к воркеру, окно, nonce/epoch и потолок
+   * токенов проверяются по-прежнему. Имя флага явное — «молча пропустить»
+   * здесь опаснее, чем назвать пропуск своим именем. */
   const modelId = String(grant.modelId || '')
   if (!modelId) return fail('E_MODEL', 'model_missing')
-  if (!models) return fail('E_MODEL', 'hash_unknown')
-  const installed = Array.isArray(models) ? models : []
-  const entry = installed.find((m) => m && String(m.name) === modelId)
-  if (!entry) return fail('E_MODEL', 'not_installed')
-  const wantDigest = normalizeDigest(entry.digest)
-  if (!wantDigest) return fail('E_MODEL', 'hash_unknown')
-  const gotDigest = normalizeDigest(grant.modelHash)
-  if (!gotDigest) return fail('E_MODEL', 'hash_unknown')
-  if (gotDigest !== wantDigest) return fail('E_MODEL', 'hash_mismatch')
+  if (!skipModelCheck) {
+    if (!models) return fail('E_MODEL', 'hash_unknown')
+    const installed = Array.isArray(models) ? models : []
+    const entry = installed.find((m) => m && String(m.name) === modelId)
+    if (!entry) return fail('E_MODEL', 'not_installed')
+    const wantDigest = normalizeDigest(entry.digest)
+    if (!wantDigest) return fail('E_MODEL', 'hash_unknown')
+    const gotDigest = normalizeDigest(grant.modelHash)
+    if (!gotDigest) return fail('E_MODEL', 'hash_unknown')
+    if (gotDigest !== wantDigest) return fail('E_MODEL', 'hash_mismatch')
+  }
 
   /* 8. Потолок токенов. Серверный потолок, а не пожелание: просить больше
    * значит гарантированно получить обрезку молча. */

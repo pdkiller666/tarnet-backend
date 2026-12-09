@@ -782,6 +782,10 @@
      причине: app.js берёт window.TarNetClientSign в момент отправки
      запроса, а не при загрузке. Модуль без DOM, грузится тестом §67. -->
 <script src="/app/client-sign.js"></script>
+<!-- P2P-постоплата (2.29.36) — ДО app.js: app.js берёт window.TarNetSettle
+     в момент отправки, а не при загрузке. Модуль без DOM и без WebRTC:
+     принимает сессию и грант аргументами, поэтому грузится и тестом §71. -->
+<script src="/app/settle-client.js"></script>
 <script src="/app/app.js"></script>
 <script src="/app/knowledge.js"></script>
 <!-- WebRTC-клиент (2.29.10, Этап 10). Отдельным файлом, а не внутри

@@ -67,7 +67,7 @@ class CumulativeLedger {
     burnTar, treasuryTar, royaltyTar,
     epoch, omega = 0, share = 0, adapterId = null, actionId = null,
     batchedFrom = null, adapterDeletedAt = null, demo = false, synthetic = false,
-    grantTaskId = null,
+    grantTaskId = null, dispatchedVia = null,
   }) {
     if (!workerAddress) throw new Error('workerAddress is required');
     const prev = this.lastFor(workerAddress);
@@ -120,8 +120,8 @@ class CumulativeLedger {
           adapterId, actionId, timestamp, prevSignature, signature, signatureAlg, createdAt,
           batchedFrom, adapterDeletedAt,
           workerSeq, prevReceiptHash, cumulativeCwu, cumulativeTar, receiptHash, payloadVersion,
-          demo, synthetic, grantTaskId)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          demo, synthetic, grantTaskId, dispatchedVia)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [seq, workerAddress, round(cwu), tier,
         round(feeGrossTar), round(feeRewardTar), round(blockRewardTar), round(rewardTar),
         round(burnTar), round(treasuryTar), round(royaltyTar), cumulativeTotal,
@@ -132,7 +132,7 @@ class CumulativeLedger {
         adapterDeletedAt,
         workerSeq, prevReceiptHash, cumulativeCwu, cumulativeTar, receiptHash, 2,
         demo ? 1 : 0, (demo || synthetic) ? 1 : 0,
-        grantTaskId || null],
+        grantTaskId || null, dispatchedVia || null],
     );
 
     return this.get(seq);
@@ -167,6 +167,10 @@ class CumulativeLedger {
        * подписываемого payload: подпись подтверждает суммы и цепочку, а
        * привязка к праву — отдельный факт, восстановимый сверкой с грантом. */
       grantTaskId: r.grantTaskId || null,
+      /* Транспорт, которым работа дошла (2.29.36). Вне подписываемого
+       * payload по той же причине, что и grantTaskId: подпись подтверждает
+       * суммы и цепочку, а маршрут — отдельный факт о доставке. */
+      dispatchedVia: r.dispatchedVia || null,
       timestamp: r.timestamp,
       prevSignature: r.prevSignature || '',
       signature: r.signature,

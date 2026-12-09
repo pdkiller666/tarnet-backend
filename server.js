@@ -142,6 +142,12 @@ function p2pWorkersFields(p2p) {
  * и без БД), поэтому проверяется обычными юнит-тестами — архив можно собрать
  * и распаковать, не поднимая сервер. */
 const p2pBundle = require('./p2p-bundle');
+/* Право на задачу и его проверка (2.29.36). Тот же модуль, что у воркера:
+ * приёмка P2P-постоплаты (`POST /p2p/settle`) обязана проверять грант ТЕМ ЖЕ
+ * кодом, что и `task-handler.js`, иначе два «проверяльщика» разойдутся на
+ * первой правке, и расхождение будет выглядеть как «воркер принял, сервер
+ * отверг». `require` ESM-модуля работает на Node 24 (проверено). */
+const taskGrant = require('./p2p-node/task-grant.js');
 /* Фаза 2: TarNet ID, оффлайн-синхронизация чатов, Knowledge Loop.
  * Спека-источник — v2.2.2 (v2.2.1 отозвана: недетерминированные ключи + wrtc). */
 const tarIdentity = require('./identity');
@@ -1873,6 +1879,19 @@ ensureColumn('work_receipts', 'payloadVersion', 'payloadVersion INTEGER DEFAULT 
 /* Привязка чека к праву (2.29.25): grant.taskId, если работа выполнена по
  * гранту. Nullable: обычная работа без гранта — законный путь. */
 ensureColumn('work_receipts', 'grantTaskId', 'grantTaskId TEXT');
+/* Каким транспортом работа дошла до начисления (2.29.36).
+ *
+ * ПОЧЕМУ НА ЧЕКЕ, А НЕ ТОЛЬКО НА worker_tasks. Плата P2P-постоплатой
+ * закрывается маршрутом `POST /p2p/settle`, у которого строки в
+ * `worker_tasks` НЕТ: грант собрал браузер и отправил по DataChannel мимо
+ * сервера. Значит доказать «эта работа пришла по p2p» можно только на самом
+ * чеке. Раньше это поле жило лишь в `worker_tasks.dispatchedVia`, и для
+ * DataChannel-пути оно было недостижимо в принципе.
+ *
+ * NULL — честное значение для строк, выпущенных до этой версии и для путей
+ * (`/work`, `/inference`), где транспорт не записывается. Подставлять туда
+ * `http` значило бы утверждать то, чего никто не измерял. */
+ensureColumn('work_receipts', 'dispatchedVia', 'dispatchedVia TEXT');
 /* synthetic — чек создан синтетикой, а не реальным воркером (2.29.24).
  *
  * Поле нужно /summary: сумма всех чеков уже сейчас включает записи
@@ -2879,7 +2898,7 @@ function lookupActionId(id) {
 /* ===== Ядро начисления =====
  * Единственный путь, которым в системе появляются токены. Никаких условий
  * «если повезло»: при γ=1 начисление всегда, при γ=0 — никогда. */
-function recordWork({ workerAddress, clientAddress, tokens, tier, adapterId, response, actionId, flush = false, demo = false, paymentMode = null, promptHashVerified = null, allowUnpaid = false, synthetic = false, grantTaskId = null }) {
+function recordWork({ workerAddress, clientAddress, tokens, tier, adapterId, response, actionId, flush = false, demo = false, paymentMode = null, promptHashVerified = null, allowUnpaid = false, synthetic = false, grantTaskId = null, dispatchedVia = null }) {
   const t = normalizeTier(tier);
   if (!t) {
     const err = new Error(`tier must be one of ${TIERS.join('|')}`);
@@ -3214,6 +3233,7 @@ function recordWork({ workerAddress, clientAddress, tokens, tier, adapterId, res
       adapterId: adapterId || BASE_MODEL,
       actionId: id,
       grantTaskId,
+      dispatchedVia,
       batchedFrom,
       adapterDeletedAt: adapter ? adapter.deletedAt : null,
       demo,
@@ -3275,8 +3295,13 @@ function recordWork({ workerAddress, clientAddress, tokens, tier, adapterId, res
       denominator,
     });
 
+    /* Успешная ветка обязана нести те же поля, что duplicate/enqueued/rejected
+     * (`actionId`, `workerAddress`, `tier`): маршрут `/p2p/settle` берёт из
+     * них транспорт и ключ идемпотентности ответа, и без них у клиента поле
+     * `actionId` приезжало бы `undefined` (тест §71.10 это и поймал). */
     return { receipt, settled, quality, conservation, epoch, emissionTar, released, payment,
-      batchedFrom, tokensUsed, pendingTokens, queued: false };
+      batchedFrom, tokensUsed, pendingTokens, actionId: id, workerAddress,
+      tier: t, adapterId: adapterId || BASE_MODEL, queued: false };
   });
 }
 
@@ -7735,6 +7760,250 @@ app.post('/p2p/signal', async (req, res) => {
     via: reply.via || 'p2p',
     elapsedMs: reply.rtt_ms ?? null,
   });
+});
+
+/* ===== P2P постоплата: приёмка чека воркера (2.29.36) =====
+ *
+ * ЗАЧЕМ ЭТОТ МАРШРУТ. В P2P-пути клиент собирает грант сам, отправляет
+ * задачу воркеру по DataChannel и получает ответ ВМЕСТЕ с подписанным
+ * чеком. Сервер в этом обмене не участвовал вовсе — значит у него не было
+ * ни строки в `worker_tasks`, ни факта доставки. Доказать «эта работа пришла
+ * по p2p» можно было только по чеку воркера, а начислить её — только этим
+ * маршрутом. Прямого пути «браузер → воркер → деньги» без него не было.
+ *
+ * ЧТО ЗДЕСЬ ПРОВЕРЯЕТСЯ (все — ДО единой записи денег):
+ *   1. Грант клиента: подпись Ed25519, привязка к воркеру, окно, nonce/epoch,
+ *      потолок токенов — ТЕМ ЖЕ `verifyGrant`, что у воркера. Дайджест модели
+ *      пропускается (`skipModelCheck`): список установленных моделей есть
+ *      только у машины воркера, и проверяет его воркер при приёме задачи.
+ *   2. Чек воркера: подпись Ed25519 по JCS-строке БЕЗ `signature` — ключом,
+ *      привязанным к адресу воркера.
+ *   3. Связка чека с грантом: `taskId`, `clientAddress`, `workerAddress`.
+ *   4. ОБЪЁМ: `tokens` берётся из ПОДПИСАННОГО чека, а не из тела запроса,
+ *      и не превышает `grant.maxTokens`. Именно это закрывает дыру: раньше
+ *      чек нёс только `cwu: 0` и клиент мог предъявить «1 токен» за работу
+ *      на 1000. Теперь подделать объём нельзя, не пересобрав подпись.
+ *   5. СОДЕРЖАНИЕ: sha256(ответа из тела) обязан совпасть с `responseHash`
+ *      в чеке. Иначе к чеку от работы A подшили бы ответ B.
+ *
+ * ЧЕГО ЭТОТ МАРШРУТ НЕ ДЕЛАЕТ. Не проверяет КАЧЕСТВО работы (это spot-check
+ * в `recordWork`, γ) и не пересчитывает ответ модели (Stage 12). Здесь —
+ * учёт оплаченного объёма по подписанному чеку, а не криптопроверка
+ * вычислений. Смешать их значило бы выдать Stage 12 за закрытый кодом.
+ *
+ * ПОЧЕМУ БЕЗ ОТДЕЛЬНОЙ `client_signature`. Грант УЖЕ подписан ключом
+ * клиента над `clientAddress` — это и есть его авторизация. Платёж идёт
+ * client→worker, то есть ровно туда, куда клиент и хотел; сторонний
+ * отправитель settle лишь исполняет намерение клиента, а не крадёт.
+ * Идемпотентность (п. 6) снимает повтор.
+ *
+ * ПОЧЕМУ НЕ СВЕЖЕСТЬ ЧЕКА, А IDEMPOTENCY. Повтор по `actionId = taskId`
+ * (ниже) возвращает существующий чек, а не второй платёж: сетевой сбой при
+ * отдаче чека не должен стоить клиенту денег. Окно грантa проверено выше.
+ */
+app.post('/p2p/settle', (req, res) => {
+  const body = req.body || {};
+  const grant = body.grant;
+  const receipt = body.receipt;
+  /* `response` — тот же текст, что воркер вернул по каналу. Пустая строка
+   * законна (модель вернула пусто): хеш пустой строки — валидный хеш. */
+  const response = typeof body.response === 'string' ? body.response : '';
+
+  if (!grant || typeof grant !== 'object') {
+    return res.status(400).json({ error: 'grant_required', note: 'нужен подписанный TaskGrant — тот же, что ушёл воркеру' });
+  }
+  if (!receipt || typeof receipt !== 'object') {
+    return res.status(400).json({ error: 'receipt_required', note: 'нужен чек воркера из кадра result' });
+  }
+
+  /* Получатель берётся из ЧЕКА: именно его ключом чек подписан, и именно
+   * ему пойдут деньги. Из тела адрес не читается — иначе начисление можно
+   * было бы перенаправить, подменив поле в запросе. */
+  const workerAddress = typeof receipt.workerAddress === 'string'
+    ? receipt.workerAddress.toLowerCase() : null;
+  if (!workerAddress || !/^0x[0-9a-f]{40}$/.test(workerAddress)) {
+    return res.status(400).json({ error: 'receipt_worker_invalid', workerAddress: receipt.workerAddress ?? null });
+  }
+
+  /* 1) Грант. `store: null` намеренно: серверная защита от повтора — это
+   * идемпотентность по `taskId` (п. 6), а не отказ по nonce. Если бы здесь
+   * стоял NonceStore, второй settle после сетевого сбоя возвращал бы
+   * E_REPLAY вместо уже выпущенного чека — то есть ошибка вместо ретрая. */
+  let grantVerdict;
+  try {
+    grantVerdict = taskGrant.verifyGrant(grant, {
+      store: null,
+      workerAddress,
+      maxTokensLimit: CONFIG.MAX_TOKENS_PER_TASK,
+      skipModelCheck: true,
+    });
+  } catch (e) {
+    return res.status(400).json({ error: 'grant_verify_threw', detail: String(e && e.message) });
+  }
+  if (!grantVerdict.ok) {
+    /* Код отказа гранта → HTTP-статус, тот же маппинг, что в спеке
+     * (`docs/TASK-GRANT-SPEC.md`, §«коды отказа»). Клиент по статусу
+     * отличает «подпись не та» (401) от «повтор» (409) и «вне окна» (408). */
+    const httpStatus = grantVerdict.code === 'E_WINDOW' ? 408
+      : grantVerdict.code === 'E_REPLAY' ? 409
+        : grantVerdict.code === 'E_MODEL' ? 422
+          : grantVerdict.code === 'E_TOKENS' ? 400
+            : 401;
+    return res.status(httpStatus).json({
+      error: 'grant_rejected', code: grantVerdict.code, reason: grantVerdict.reason,
+    });
+  }
+
+  /* 3) Чек обязан описывать ТУ ЖЕ задачу, что грант. `verifyGrant` уже
+   * сверил `grant.workerAddress === workerAddress`, поэтому отдельная
+   * проверка адреса воркера здесь не нужна. */
+  if (String(receipt.taskId) !== grantVerdict.taskId) {
+    return res.status(400).json({
+      error: 'receipt_task_mismatch', grantTaskId: grantVerdict.taskId, receiptTaskId: receipt.taskId ?? null,
+    });
+  }
+  if (String(receipt.clientAddress || '').toLowerCase() !== grantVerdict.clientAddress) {
+    return res.status(400).json({
+      error: 'receipt_client_mismatch', grantClient: grantVerdict.clientAddress, receiptClient: receipt.clientAddress ?? null,
+    });
+  }
+
+  /* 2) Подпись чека. Ключ воркера — из `ws_worker_auth` (WS-рукопожатие),
+   * с откатом на `tar_id`. Тем же ключом подписан `hello` и чек: второй
+   * идентичности у воркера нет, и заводить её здесь не за чем. */
+  const wk = workAuthKey(workerAddress);
+  if (!wk || !wk.pubkeyHex) {
+    return res.status(403).json({
+      error: 'DEVICE_KEY_UNKNOWN', workerAddress,
+      note: 'у адреса нет привязанного ключа: воркер ещё не проходил handshake',
+    });
+  }
+  let receiptOk = false;
+  try {
+    const { signature: _drop, ...receiptBody } = receipt;
+    receiptOk = crypto.verify(
+      null,
+      Buffer.from(jcs.stringify(receiptBody), 'utf8'),
+      taskGrant.ed25519PublicKeyFromRaw(Buffer.from(String(wk.pubkeyHex), 'hex')),
+      Buffer.from(String(receipt.signature || ''), 'base64'),
+    );
+  } catch (_e) { receiptOk = false; }
+  if (!receiptOk) {
+    return res.status(401).json({
+      error: 'receipt_signature_invalid', workerAddress, key_source: wk.source,
+      note: 'чек не сходится с ключом воркера — объём или содержание подделаны',
+    });
+  }
+
+  /* 4) ОБЪЁМ — из подписанного чека, НЕ из тела. Клиент не может назвать
+   * больше токенов, чем подписал воркер, и не может назвать меньше, чтобы
+   * недоплатить: `tokens` уже зафиксирован подписью. */
+  const tokens = Math.floor(Number(receipt.tokens) || 0);
+  if (!Number.isFinite(tokens) || tokens <= 0) {
+    return res.status(422).json({ error: 'receipt_tokens_invalid', tokens: receipt.tokens ?? null });
+  }
+  const maxTokens = Number(grant.maxTokens);
+  if (Number.isFinite(maxTokens) && maxTokens > 0 && tokens > maxTokens) {
+    return res.status(422).json({
+      error: 'receipt_tokens_above_grant', tokens, maxTokens,
+      note: 'воркер заявил больше токенов, чем разрешал грант',
+    });
+  }
+
+  /* 5) СОДЕРЖАНИЕ. sha256 ответа из тела обязан совпасть с `responseHash`
+   * в чеке: иначе к чеку от работы A подшили бы ответ B (или пустышку), и
+   * `verifyQuality` оценил бы не тот текст, за который заплачено. */
+  const responseHash = crypto.createHash('sha256').update(response, 'utf8').digest('hex');
+  if (String(receipt.responseHash || '').toLowerCase() !== responseHash) {
+    return res.status(422).json({
+      error: 'response_hash_mismatch', expected: receipt.responseHash ?? null, got: responseHash,
+    });
+  }
+
+  /* Тир работы (κ) клиент называет сам — как в `/inference` (там `tier`
+   * тоже клиентское поле). Доверие к нему то же: занижение тира занижает
+   * ставку, но качество всё равно проверяет `verifyQuality` (γ). Заводить
+   * вторую модель доверия только для P2P значило бы разойтись с HTTP-путём. */
+  const tier = normalizeTier(body.tier ?? 'base');
+  if (!tier) {
+    return res.status(400).json({ error: `tier must be one of ${TIERS.join('|')}`, received: body.tier ?? null });
+  }
+
+  /* 6) Начисление — тем же ядром, что `/work` и `/inference`. Разница
+   * только в двух полях: `grantTaskId` (связь чека с правом) и
+   * `dispatchedVia: 'p2p'` (доказательство транспорта на самом чеке).
+   * `actionId = taskId` — ключ идемпотентности: повтор возвращает тот же
+   * чек, а не второй платёж. */
+  try {
+    const outcome = recordWork({
+      workerAddress,
+      clientAddress: grantVerdict.clientAddress,
+      tokens,
+      tier,
+      adapterId: typeof body.adapterId === 'string' && body.adapterId.length ? body.adapterId : null,
+      response,
+      actionId: grantVerdict.taskId,
+      grantTaskId: grantVerdict.taskId,
+      dispatchedVia: 'p2p',
+      paymentMode: String(body.paymentMethod || 'TAR').toUpperCase() === 'TAR'
+        && String(body.paymentMode || '').toUpperCase() === 'TAR_UTILITY'
+        ? 'TAR_UTILITY' : null,
+    });
+
+    const common = {
+      dispatchedVia: 'p2p',
+      actionId: outcome.actionId,
+      workerAddress: outcome.workerAddress,
+      clientAddress: grantVerdict.clientAddress,
+      tier: outcome.tier,
+      tokens,
+    };
+    if (outcome.duplicate) {
+      return res.status(200).json({
+        ...common, duplicate: true, existing: outcome.existing,
+        queued: outcome.existing === 'pending',
+        receipt: outcome.receipt || null,
+        cumulative_receipt: ledger.getCumulativeReceipt(workerAddress),
+      });
+    }
+    if (outcome.queued) {
+      return res.status(202).json({
+        ...common, queued: true, reason: outcome.reason,
+        pending_work: outcome.pending_work, threshold: outcome.threshold, receipt: null,
+      });
+    }
+    if (outcome.rejected) {
+      return res.status(422).json({
+        ...common, queued: false, rejected: true, reason: outcome.reason, quality: outcome.quality, receipt: null,
+      });
+    }
+    const { receipt: rec, settled, quality, conservation, epoch } = outcome;
+    return res.status(201).json({
+      ...common,
+      receipt: rec,
+      cumulative_receipt: ledger.getCumulativeReceipt(workerAddress),
+      breakdown: {
+        cwu: settled.cwu.cwu, kappa: settled.cwu.kappa, gamma: settled.cwu.gamma,
+        tokens: settled.cwu.tokens, tier: settled.cwu.tier,
+        feeGrossTar: settled.fee.gross, feeRewardTar: settled.fee.worker,
+        rewardTar: settled.workerTotal, burnTar: settled.burnTotal,
+        treasuryTar: settled.treasuryTotal, royaltyTar: settled.royaltyTotal,
+      },
+      quality, conservation, epoch: { index: epoch },
+    });
+  } catch (e) {
+    /* Тот же маппинг, что у `/work`: клиент должен получать причину, а не 500. */
+    if (e.code === 'BAD_TIER') return res.status(400).json({ error: e.message, code: 'BAD_TIER' });
+    if (e.code === 'UNKNOWN_WORKER') return res.status(400).json({ error: e.message, code: 'UNKNOWN_WORKER', workerAddress });
+    if (e.code === 'SELF_DEALING') return res.status(400).json({ error: e.message, code: 'SELF_DEALING', charged: false });
+    if (e.code === 'ADAPTER_DELETED') return res.status(409).json({ error: e.message, code: 'ADAPTER_DELETED' });
+    if (e.code === 'ACTION_ID_CONFLICT') return res.status(409).json({ error: e.message, code: 'ACTION_ID_CONFLICT' });
+    if (e.code === 'BAD_GRANT_TASK_ID') return res.status(400).json({ error: e.message, code: 'BAD_GRANT_TASK_ID' });
+    if (e.code === 'CLIENT_REQUIRED' || e.code === 'PAYMENT_FAILED') {
+      return res.status(402).json({ error: e.message, code: e.code, payment: e.payment ?? null, charged: false });
+    }
+    throw e;
+  }
 });
 
 /* --- Onion Routing: сборка и доставка луковичного пакета (Фаза 2/3) ---

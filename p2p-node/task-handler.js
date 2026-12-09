@@ -25,6 +25,7 @@
  */
 
 import { verifyGrant, signJcs } from './task-grant.js'
+import crypto from 'node:crypto'
 
 /** Пределы кадра (спека §5). Больше — `E_TOKENS / payload_bytes`: контракт
  *  кодов отказа фиксирован, а «задача больше, чем воркер примет» — это
@@ -208,7 +209,35 @@ export function createTaskHandler({
        * `blockRewardUnits` — нули намеренно: воркер не считает деньги, он
        * сообщает объём работы. `assuranceLevel` — только `self_reported`:
        * `spot_checked` и `committee_verified` появятся со Stage 11/12, и
-       * написать их раньше значит выдать непроверенное за проверенное. */
+       * написать их раньше значит выдать непроверенное за проверенное.
+       *
+       * ОБЪЁМ РАБОТЫ — В ПОДПИСЬ (2.29.36).
+       *
+       * ДО этой правки чек нёс только `cwu: 0` и НИ ОДНОГО числа о том,
+       * сколько посчитано. Подпись воркера подтверждала «этот узел отвечал»,
+       * но не «он посчитал столько-то токенов». Значит клиент мог заказать
+       * 1000 токенов, предъявить серверу «1 токен» — и оплатить копейки:
+       * подпись была снята не с того факта. Теперь `tokens` (сколько реально
+       * сгенерировано) и `responseHash` (sha256 текста ответа) входят в
+       * подписанный чек, и подделать объём, не пересобирая подпись, нельзя.
+       *
+       * ПОЧЕМУ `tokens`, А НЕ `cwu`. `cwu` — это ДЕНЬГИ (`tokens × κ × γ`),
+       * их считает сервер: κ и γ известны только ему (`config.js`,
+       * spot-check). Воркер сообщает только СЫРОЙ объём — то, что видит у
+       * себя. Смешать это значило бы дать воркеру право назначать ставку.
+       *
+       * КАКОЕ ИМЯ ТОКЕНОВ. `completion_tokens`, а не `total_tokens`:
+       * `maxTokens` гранта ограничивает ГЕНЕРАЦИЮ, а промпт клиент уже
+       * оплатил, отправив его. Взять `total_tokens` значило бы платить
+       * воркеру за разбор чужого текста.
+       *
+       * ЧЕГО ЭТО НЕ ДЕЛАЕТ. Не превращает чек в чек ЛЕДЖЕРА: денег тут
+       * нет по-прежнему. Запись, `seq` и `prevReceiptHash` появляются
+       * только на сервере, после `POST /p2p/settle`. */
+      const usage = out.usage || {}
+      const tokens = Math.max(1, Math.floor(Number(
+        usage.completion_tokens ?? usage.total_tokens ?? 0) || 0))
+      const responseHash = crypto.createHash('sha256').update(textOut, 'utf8').digest('hex')
       const receipt = {
         type: 'receipt',
         taskId: verified.taskId,
@@ -217,6 +246,8 @@ export function createTaskHandler({
         epoch: verified.epoch,
         modelId: String(grant.modelId),
         modelHash: String(grant.modelHash),
+        tokens,
+        responseHash,
         cwu: 0,
         feeRewardUnits: 0,
         blockRewardUnits: 0,
