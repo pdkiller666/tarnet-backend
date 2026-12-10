@@ -141,7 +141,10 @@
       const sig = await subtle.sign(
         { name: 'Ed25519' }, a.privateKey, new TextEncoder().encode(payload),
       );
-      return { ok: true, payload, signature: bytesToB64(sig), nonce, timestamp };
+      /* promptHash возвращается наравне с payload (2.31.1): вызывающему он
+       * нужен для диагностики — показать, ЧТО подписано, а не только чем.
+       * На проверку не влияет: сервер считает хеш сам и сверяет строку. */
+      return { ok: true, payload, signature: bytesToB64(sig), nonce, timestamp, promptHash };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
     }

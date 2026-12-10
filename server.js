@@ -384,6 +384,35 @@ function verifyPayload(payload, signatureB64, publicKeyPem) {
  * Канонический payload фиксирован и не зависит от порядка полей в JSON:
  *   clientAddress:workerAddress:tokens:tier:actionId
  * actionId пустой — значит пустая строка, а не пропуск разделителя. */
+
+/* Диагностика отказа подписи (2.31.1).
+ *
+ * ПОЧЕМУ ЭТО ОТДЕЛЬНАЯ ФУНКЦИЯ, А НЕ СТРОКА У КАЖДОГО `return`. Причина
+ * «client_signature rejected» без полей неотличима от гадания: каноническая
+ * строка обязана совпасть с серверной БАЙТ В БАЙТ, и расхождение ОДНОГО
+ * поля — регистр адреса, `tier` числом вместо строки, чужой `nonce` — даёт
+ * ровно тот же текст ответа. Один хелпер держит формат лога единым, а
+ * дублирование по шести `return` разошлось бы на первой правке.
+ *
+ * Секрета здесь нет: адреса публичны, подпись — не ключ, `promptHash` — хеш,
+ * а не текст промпта. Приватный ключ в лог не попадает никогда. */
+function warnSignatureReject(where, body, detail) {
+  try {
+    const sig = String(body?.client_signature ?? body?.clientSignature ?? '');
+    console.warn('[client_signature] отказ (%s): %s', where, detail.reason);
+    console.warn('[client_signature]   clientAddress=%s workerAddress=%s tier=%s',
+      body?.clientAddress ?? '(не назван)',
+      body?.workerAddress ?? '(пусто)',
+      body?.tier ?? '(не задан)');
+    console.warn('[client_signature]   nonce=%s timestamp=%s',
+      body?.nonce ?? '(нет)', body?.timestamp ?? '(нет)');
+    console.warn('[client_signature]   canonical_payload=%s',
+      detail.payload ?? '(не построен)');
+    console.warn('[client_signature]   signature_received=%s…%s (len %d)',
+      sig.slice(0, 16), sig.slice(-8), sig.length);
+  } catch (_e) { /* диагностика не должна ломать запрос */ }
+}
+
 function clientSignPayload({ clientAddress, workerAddress, tokens, tier, actionId }) {
   return [clientAddress, workerAddress, String(tokens), String(tier), actionId || ''].join(':');
 }
@@ -396,17 +425,29 @@ function checkClientSignature(body, { workerAddress, tokens, tier }) {
 
   const clientAddress = typeof body.clientAddress === 'string' ? body.clientAddress : null;
   if (!clientAddress) {
-    return { ok: false, present: true, reason: 'client_signature requires clientAddress' };
+    const r = { ok: false, present: true, reason: 'client_signature requires clientAddress' };
+    warnSignatureReject('checkClientSignature', body, r);
+    return r;
   }
   const w = get('SELECT publicKeyPem FROM wallets WHERE address = ?', [clientAddress]);
   if (!w || !w.publicKeyPem) {
-    return { ok: false, present: true, reason: 'unknown clientAddress — no public key on file' };
+    const r = { ok: false, present: true, reason: 'unknown clientAddress — no public key on file' };
+    warnSignatureReject('checkClientSignature', body, r);
+    return r;
   }
 
   const payload = clientSignPayload({
     clientAddress, workerAddress, tokens, tier, actionId: body.actionId,
   });
   const valid = verifyPayload(payload, String(sig), w.publicKeyPem);
+  if (!valid) {
+    /* Собираем каноническую строку сервера — её сравнивают с клиентской из
+     * лога браузера. Ожидаемый адрес и подпись уже печатает хелпер. */
+    warnSignatureReject('checkClientSignature', body, {
+      reason: 'signature does not match the canonical payload',
+      payload,
+    });
+  }
   return {
     ok: valid,
     present: true,
@@ -462,11 +503,15 @@ function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = tru
 
   const clientAddress = typeof body.clientAddress === 'string' ? body.clientAddress : null;
   if (!clientAddress) {
-    return { ok: false, present: true, reason: 'client_signature requires clientAddress' };
+    const r = { ok: false, present: true, reason: 'client_signature requires clientAddress' };
+    warnSignatureReject('checkInferenceSignature', body, r);
+    return r;
   }
   const w = get('SELECT publicKeyPem FROM wallets WHERE address = ?', [clientAddress]);
   if (!w || !w.publicKeyPem) {
-    return { ok: false, present: true, reason: 'unknown clientAddress — no public key on file' };
+    const r = { ok: false, present: true, reason: 'unknown clientAddress — no public key on file' };
+    warnSignatureReject('checkInferenceSignature', body, r);
+    return r;
   }
 
   /* Без nonce и timestamp подпись не проверяется вовсе: старый клиент,
@@ -475,10 +520,12 @@ function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = tru
   const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
   const tsRaw = body.timestamp != null ? Number(body.timestamp) : NaN;
   if (!nonce || !Number.isFinite(tsRaw)) {
-    return {
+    const r = {
       ok: false, present: true, reason: 'client_signature requires nonce and timestamp',
       code: 'SIGNATURE_FIELDS_MISSING',
     };
+    warnSignatureReject('checkInferenceSignature', body, r);
+    return r;
   }
 
   /* Окно проверяется ДО подписи: просроченный запрос незачем проверять
@@ -486,10 +533,12 @@ function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = tru
    * запрос успевал бы «сжечь» nonce, которым клиент ещё хотел пользоваться. */
   const skew = Math.abs(Date.now() - tsRaw);
   if (skew > INFERENCE_SIGNATURE_WINDOW_MS) {
-    return {
+    const r = {
       ok: false, present: true, reason: 'signed request is outside the 5 minute window',
       code: 'SIGNATURE_EXPIRED', skewMs: skew,
     };
+    warnSignatureReject('checkInferenceSignature', body, r);
+    return r;
   }
 
   const promptHash = crypto.createHash('sha256')
@@ -497,6 +546,13 @@ function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = tru
   const payload = [clientAddress, workerAddress || '', String(tier), promptHash, nonce, String(tsRaw)].join(':');
   const valid = verifyPayload(payload, String(sig), w.publicKeyPem);
   if (!valid) {
+    /* Самая частая причина «client_signature rejected»: строка клиента
+     * разошлась с серверной хотя бы в одном поле. Печатаем обе — причину
+     * видно по первой же попытке, а не по серии догадок. */
+    warnSignatureReject('checkInferenceSignature', body, {
+      reason: 'signature does not match the canonical payload',
+      payload,
+    });
     return {
       ok: false, present: true, valid: false, payload,
       reason: 'signature does not match the canonical payload',
@@ -511,10 +567,12 @@ function checkInferenceSignature(body, { workerAddress, tier, consumeNonce = tru
     try {
       run('INSERT INTO inference_nonces (nonce, usedAt) VALUES (?, ?)', [nonce, Date.now()]);
     } catch (_e) {
-      return {
+      const r = {
         ok: false, present: true, valid: true, payload,
         reason: 'nonce already used — запрос повторён', code: 'NONCE_REUSED',
       };
+      warnSignatureReject('checkInferenceSignature', body, r);
+      return r;
     }
     sweepInferenceNonces();
   }

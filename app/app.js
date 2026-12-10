@@ -1817,6 +1817,20 @@ async function signInference({ clientAddress, prompt, tier, modelId }) {
     privateKey: IDENTITY.privKey,
   });
   if (!out.ok) return out;
+  /* Диагностика 2.31.1: печатаем ровно те поля, что уходят в подпись, и
+   * готовую каноническую строку. Без этого «client_signature rejected» с
+   * сервера не отличить от расхождения ОДНОГО поля: строка подписи обязана
+   * совпасть с серверной байт в байт. Приватного ключа в логе нет — только
+   * адреса, тир, хеш промпта (не сам текст) и одноразовые nonce/timestamp. */
+  console.log('[client-sign] подпись /inference:', {
+    clientAddress,
+    workerAddress,
+    tier: t,
+    promptHash: out.promptHash,
+    nonce: out.nonce,
+    timestamp: out.timestamp,
+    payload: out.payload,
+  });
   /* nonce и timestamp возвращаются вместе с подписью: сервер проверяет их
    * ПЕРЕД криптографией и гасит nonce атомарно. Отправить подпись, но не
    * отправить nonce, значит получить SIGNATURE_FIELDS_MISSING (2.29.30). */
