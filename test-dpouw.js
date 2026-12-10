@@ -8740,9 +8740,18 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
         /* Живой воркер обязан быть виден в /health сразу после рукопожатия:
          * `p2pPrecondition` в браузере читает именно это число. */
         const h43 = (await api('/health')).body || {};
+        /* Проверка двусторонняя НАМЕРЕННО: `active_p2p_workers` — сумма, а
+         * `ws_channels` — вклад сокетов. Проверять только сумму значило бы
+         * пропустить дефект, поймавший себя на проде 2.30.0: `p2pStatusFact`
+         * считал `ws_channels`, а `p2pWorkersFields` его выбрасывал, и поле
+         * отсутствовало в ответе вовсе. Число в деталях (`ws: undefined`)
+         * сделало бы проверку зелёной при потерянном факте. */
         ok('43.6h /health считает WS-воркера в active_p2p_workers',
           Number(h43.active_p2p_workers) >= 1,
           { active_p2p_workers: h43.active_p2p_workers, ws: h43.ws_channels });
+        ok('43.6h2 /health ОТДАЁТ вклад сокетов числом, а не выбрасывает',
+          typeof h43.ws_channels === 'number' && h43.ws_channels >= 1,
+          { ws_channels: h43.ws_channels, type: typeof h43.ws_channels });
 
         /* Полный обмен SDP по кадровому каналу. SDP здесь минимальный и
          * невалидный для ICE — проверяется ДОСТАВКА, а не соединение: живое

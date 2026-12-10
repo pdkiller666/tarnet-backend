@@ -162,6 +162,15 @@ function p2pWorkersFields(p2p) {
     p2p_worker_records: known ? p2p.records : null,
     p2p_model_families: known && Array.isArray(p2p.model_families) ? p2p.model_families : null,
     p2p_transport_known: known,
+    /* Вклад сокетов ОТДАЁТСЯ наружу, а не только считается.
+     *
+     * Дефект, поймавший себя на проде 2.30.0: `p2pStatusFact` складывал
+     * `ws_channels`, а эта функция его не переносила — поле вычислялось и
+     * выбрасывалось, поэтому `/health` его не содержал вовсе, и по ответу
+     * нельзя было отличить «воркеров нет» от «считаем, но не показываем».
+     * Ровно тот же класс, что §Б.128: факт известен системе и теряется на
+     * пути к тому месту, где его читают. */
+    ws_channels: p2p && Number.isFinite(p2p.ws_channels) ? p2p.ws_channels : 0,
   };
 }
 /* 2.22.7: архив p2p-node для установщика. Модуль чистый (fs + zlib, без сети
