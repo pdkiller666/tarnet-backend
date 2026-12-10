@@ -14384,6 +14384,78 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       'стили отсутствуют');
   }
 
+  /* ===== 74. Человеческий текст на отказ подписи (2.31.3) =====
+   *
+   * Участник пилота упирался в английский код `client_signature rejected`:
+   * причина отказа лежала в журнале СЕРВЕРА, а в пузыре человек видел строку,
+   * которую не мог прочитать. Проверяется ПОВЕДЕНИЕ сервера: на отказ приходит
+   * поле `message` с понятным текстом, при этом машинные `error`/`code` не
+   * тронуты (по ним ветвятся тесты и клиенты). Плюс — что PWA переводит код
+   * сама, не полагаясь на свежесть сервера. */
+  section('74. Отказ подписи несёт человеческий текст, машинные коды не тронуты');
+  {
+    const HUMAN_SIG = /Ошибка подписи/;
+    const prod74 = await spawnServer({ DEMO_MODE: '0', TARNET_REQUIRE_PAYMENT: '1' });
+    try {
+      /* --- 74.1: адрес назван, подписи нет → 401 с человеческим message --- */
+      const worker74 = runAddress('s74-w');
+      const victim74 = runAddress('s74-c');
+      const r74 = await apiAt(prod74.base, '/work', 'POST', {
+        workerAddress: worker74, clientAddress: victim74, tokens: 1000, tier: 'base',
+        response: 'x', actionId: runId('s74-unsigned'), nosig: true,
+      });
+      ok('74.1 401 CLIENT_SIGNATURE_REQUIRED несёт понятный русский message',
+        r74.status === 401
+          && r74.body?.code === 'CLIENT_SIGNATURE_REQUIRED'
+          && typeof r74.body?.message === 'string' && HUMAN_SIG.test(r74.body.message),
+        { status: r74.status, code: r74.body?.code, message: r74.body?.message });
+      ok('74.2 машинный код CLIENT_SIGNATURE_REQUIRED сохранён (клиенты и тесты ветвятся по нему)',
+        r74.body?.error === 'CLIENT_SIGNATURE_REQUIRED' && r74.body?.charged === false,
+        { error: r74.body?.error, charged: r74.body?.charged });
+
+      /* --- 74.3: подпись не сходится → 400 с человеческим message ---
+       * Кошелёк зарегистрирован (ключ на файле есть), но подпись чужая:
+       * это ровно тот путь, где раньше уходил голый английский код. */
+      const pair74 = crypto.generateKeyPairSync('ed25519');
+      const pub74 = pair74.publicKey.export({ type: 'spki', format: 'pem' });
+      const wallet74 = await apiAt(prod74.base, '/wallet', 'POST', { publicKeyPem: pub74 });
+      const cli74 = wallet74.body?.address;
+      const badSig74 = crypto.sign(null, Buffer.from('совсем другой payload', 'utf8'), pair74.privateKey).toString('base64');
+      /* БЕЗ `nosig`: подпись ВОРКЕРА должна пройти, иначе сервер ответит
+       * 403 HANDSHAKE_REQUIRED на шаг раньше и проверка подписи клиента
+       * просто не выполнится (это и поймал прогон — тест стоял не на том
+       * пути). Невалидной остаётся ровно подпись КЛИЕНТА. */
+      const r74b = await apiAt(prod74.base, '/work', 'POST', {
+        workerAddress: worker74, clientAddress: cli74, tokens: 1000, tier: 'base',
+        response: 'y', actionId: runId('s74-bad'), client_signature: badSig74,
+      });
+      ok('74.3 400 client_signature rejected несёт понятный русский message',
+        r74b.status === 400
+          && r74b.body?.error === 'client_signature rejected'
+          && typeof r74b.body?.message === 'string' && HUMAN_SIG.test(r74b.body.message),
+        { status: r74b.status, error: r74b.body?.error, message: r74b.body?.message });
+      ok('74.4 причина отказа (reason/payload) осталась в ответе для диагностики',
+        typeof r74b.body?.reason === 'string' && r74b.body.reason.length > 0
+          && typeof r74b.body?.payload === 'string',
+        { reason: r74b.body?.reason, payload: r74b.body?.payload });
+    } finally {
+      prod74.stop();
+    }
+
+    /* --- 74.5: PWA переводит код сама, не полагаясь на свежесть сервера ---
+     * Сервер и оболочка обновляются не одновременно: установленная PWA
+     * могла остаться на старом app.js без карты текстов. Проверяем, что
+     * карта есть в исходнике и подключена в catch отправки. */
+    const app74 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    ok('74.5 PWA держит свою карту текста для отказа подписи',
+      /const SIGNATURE_ERROR_TEXT = 'Ошибка подписи/.test(app74)
+        && /SIGNATURE_ERROR_CODES\.has/.test(app74),
+      'нет карты или её использования');
+    ok('74.6 catch отправки подставляет человеческий текст, а не английский код',
+      /isSignatureReject\s*\n?\s*\?\s*\(srvMsg \|\| SIGNATURE_ERROR_TEXT\)/.test(app74),
+      'ветка перевода не подключена в catch');
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

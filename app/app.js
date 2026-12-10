@@ -1777,6 +1777,21 @@ function receiptBlock(res) {
  * Вынесена из submit-обработчика, потому что её же вызывает кнопка
  * «Повторить»: повтор — это тот же запрос без нового сообщения человека.
  */
+/* Тексты для отказов подписи (2.31.3).
+ *
+ * ПОЧЕМУ СВОЯ КАРТА, А НЕ ТОЛЬКО СЕРВЕР. Сервер теперь тоже шлёт `message`
+ * (server.js), но PWA показывает ошибку по `e.message`, а туда `call()`
+ * кладёт `data.error` — машинный код (`client_signature rejected`,
+ * `CLIENT_SIGNATURE_REQUIRED`). Английский код в пузыре участник пилота
+ * прочитать не мог. Карта живёт на клиенте, чтобы понятный текст был даже
+ * у старой версии сервера; `message` с сервера — второй пояс на случай,
+ * если клиент отстал. */
+const SIGNATURE_ERROR_TEXT = 'Ошибка подписи. Попробуйте обновить страницу или перезайти в кошелёк. Если не помогает — напишите нам.';
+const SIGNATURE_ERROR_CODES = new Set([
+  'client_signature rejected',
+  'CLIENT_SIGNATURE_REQUIRED',
+]);
+
 const FALLBACK_REASONS = {
   no_workers: 'воркеров нет в сети — подключите свой ПК',
   worker_timeout: 'воркер не ответил за отведённое время — возможно, ПК спит',
@@ -2275,7 +2290,21 @@ async function sendPrompt(prompt, opts = {}) {
        * идёт проверять баланс провайдера, лимиты и сеть. Причина от
        * адаптера называет провайдера и ожидаемый формат ключа. */
       const why = e.data && typeof e.data.details === 'string' ? e.data.details : '';
-      b.textContent = why ? `Ошибка: ${e.message}\n${why}` : `Ошибка: ${e.message}`;
+      /* Отказ подписи — единственный код, который переводим на клиенте
+       * сами, а не печатаем как есть. Причина — не техническая тайна, а
+       * действие человека: обновить страницу или перезайти в кошелёк.
+       * `message` с сервера приоритетнее своей карты (он может быть точнее
+       * для конкретной причины), но если его нет — берём свой текст, чтобы
+       * английский код не доехал до участника пилота. */
+      const isSignatureReject = SIGNATURE_ERROR_CODES.has(String(e.message || ''))
+        || SIGNATURE_ERROR_CODES.has(String(e.data?.code || ''))
+        || SIGNATURE_ERROR_CODES.has(String(e.data?.error || ''));
+      const srvMsg = e.data && typeof e.data.message === 'string' && e.data.message.trim()
+        ? e.data.message.trim() : '';
+      const shown = isSignatureReject
+        ? (srvMsg || SIGNATURE_ERROR_TEXT)
+        : e.message;
+      b.textContent = why ? `Ошибка: ${shown}\n${why}` : `Ошибка: ${shown}`;
       b.classList.add('error-bubble');
 
       /* 402 — не поломка, а нехватка тестовых денег на комиссию Tier 6.

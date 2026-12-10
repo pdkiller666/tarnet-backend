@@ -6986,6 +6986,7 @@ function handleWork(req, res) {
       return res.status(401).json({
         error: 'CLIENT_SIGNATURE_REQUIRED',
         code: 'CLIENT_SIGNATURE_REQUIRED',
+        message: 'Ошибка подписи. Попробуйте обновить страницу или перезайти в кошелёк. Если не помогает — напишите нам.',
         note: 'clientAddress назван — подпись клиента обязательна: платить чужими деньгами нельзя',
         charged: false,
         payload_template: 'clientAddress:workerAddress:tokens:tier:actionId',
@@ -7069,7 +7070,19 @@ function handleWork(req, res) {
     workerAddress: body.workerAddress, tokens, tier: body.tier ?? 'base',
   });
   if (!sig.ok) {
-    return res.status(400).json({ error: 'client_signature rejected', reason: sig.reason, payload: sig.payload });
+    /* Человеческий текст отдельным полем `message`.
+     *
+     * ПОЧЕМУ НЕ ЗАМЕНА `error`. `error` — машинный код: по нему ветвятся
+     * тесты и клиенты, и переименование сломало бы их молча. `message` —
+     * то, что показывают человеку, когда у клиента нет своей карты кодов
+     * (PWA держит свою, см. `SIGNATURE_ERROR_TEXT` в `app/app.js`). Голое
+     * `client_signature rejected` участник пилота прочитать не мог. */
+    return res.status(400).json({
+      error: 'client_signature rejected',
+      message: 'Ошибка подписи. Попробуйте обновить страницу или перезайти в кошелёк. Если не помогает — напишите нам.',
+      reason: sig.reason,
+      payload: sig.payload,
+    });
   }
   try {
     const outcome = recordWork({
@@ -11090,6 +11103,7 @@ async function runInference(req, res) {
       return res.status(401).json({
         error: 'CLIENT_SIGNATURE_REQUIRED',
         code: 'CLIENT_SIGNATURE_REQUIRED',
+        message: 'Ошибка подписи. Попробуйте обновить страницу или перезайти в кошелёк. Если не помогает — напишите нам.',
         note: 'clientAddress назван — подпись клиента обязательна',
         charged: false,
       });
@@ -11100,7 +11114,14 @@ async function runInference(req, res) {
    * после оплаты проверка уже ничего не защищает. */
   const sig = checkInferenceSignature(body, { workerAddress, tier });
   if (!sig.ok) {
-    return res.status(400).json({ error: 'client_signature rejected', reason: sig.reason, payload: sig.payload });
+    /* Человеческий текст в `message`; машинные `error`/`reason`/`payload`
+     * не тронуты — по ним ветвятся тесты и клиенты. */
+    return res.status(400).json({
+      error: 'client_signature rejected',
+      message: 'Ошибка подписи. Попробуйте обновить страницу или перезайти в кошелёк. Если не помогает — напишите нам.',
+      reason: sig.reason,
+      payload: sig.payload,
+    });
   }
 
   /* ===== 2.5) Агентский шлюз (Волна 4) =====
