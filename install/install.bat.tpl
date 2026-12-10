@@ -105,6 +105,17 @@ echo [1/4] Node.js: ok
 echo       %NODE_EXE%
 
 rem ---------- 2/4 Ollama ----------
+rem
+rem Headless since 2.31.4. This installer NEVER opens an interactive Ollama
+rem session and never starts a chat window: install is silent
+rem (`OllamaSetup.exe /S`), and `ollama pull`/`list` run inside THIS
+rem installer's own console. Ollama has no web UI of its own - port :11434
+rem only answers "Ollama is running". The user must try the model ONLY in the
+rem TarNet PWA, never in a separate Ollama window.
+rem
+rem NOTE: this file must stay pure ASCII (test 31.3): Windows CMD reads a
+rem .bat in OEM/CP866, so any Cyrillic in UTF-8 becomes garbage and breaks
+rem the whole installer. See MANIFEST B.137.
 set "OLLAMA_EXE="
 for /f "delims=" %%i in ('where ollama 2^>nul') do if not defined OLLAMA_EXE set "OLLAMA_EXE=%%i"
 if defined OLLAMA_EXE goto have_ollama
@@ -116,15 +127,26 @@ if not exist "%OLLAMA_SETUP%" goto no_ollama
 
 start /wait "" "%OLLAMA_SETUP%" /S
 del "%OLLAMA_SETUP%" >nul 2>nul
+rem Keep the model off the whole Wi-Fi: the Ollama server listens on
+rem 127.0.0.1:11434 by default, but a foreign profile may have set 0.0.0.0.
+rem If the value is NOT set by hand, pin loopback at the user level (setx)
+rem so it survives a reboot. We leave an already-set value alone - the owner
+rem may have his own reasons. Applies on the next Ollama server start, not
+rem to an already-running tray.
+if not defined OLLAMA_HOST (
+  set "OLLAMA_HOST=127.0.0.1:11434"
+  setx OLLAMA_HOST "127.0.0.1:11434" >nul 2>nul
+)
 
 if exist "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" set "OLLAMA_EXE=%LOCALAPPDATA%\Programs\Ollama\ollama.exe"
 if not defined OLLAMA_EXE goto no_ollama
 
 :have_ollama
-echo [2/4] Ollama: ok
+echo [2/4] Ollama: ok (server runs in background on 127.0.0.1:11434)
 echo       %OLLAMA_EXE%
 
-rem wait for the local Ollama server to come up (its installer starts it)
+rem wait for the local Ollama server to come up (its installer starts it
+rem BACKGROUND, without our opening any terminal: we only poll its HTTP port)
 set /a WAIT=0
 :wait_ollama
 curl.exe -s -f --max-time 2 -o NUL "http://127.0.0.1:11434/api/tags" >nul 2>nul
@@ -135,7 +157,7 @@ timeout /t 2 /nobreak >nul
 goto wait_ollama
 
 :ollama_ready
-echo [2/4] Ollama server responds
+echo [2/4] Ollama server responds (loopback 127.0.0.1:11434 only)
 goto model
 
 :no_ollama

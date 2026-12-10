@@ -14456,6 +14456,77 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       'ветка перевода не подключена в catch');
   }
 
+  /* ===== 75. Ollama в фоне, а человек — только в TarNet (2.31.4) =====
+   *
+   * Цель релиза — не дать искать модель «где-то ещё». Две части: (а) PWA
+   * говорит прямо, что модель уже работает локально в фоне; (б) скрипты
+   * запуска НЕ открывают интерфейс/чат Ollama. Живого Windows/PC в гейте
+   * нет, поэтому установщики проверяются по исходнику — это честно узкая
+   * проверка: она доказывает, что `ollama run` не запускается и что
+   * headless-путь есть, но не то, как ведёт себя трей на конкретной машине. */
+  section('75. Ollama работает в фоне, интерфейс человека — только TarNet');
+  {
+    const html75 = fs.readFileSync(path.join(__dirname, 'app', 'index.html'), 'utf8');
+    const app75 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    const css75 = fs.readFileSync(path.join(__dirname, 'app', 'styles.css'), 'utf8');
+
+    /* --- 75.1: подпись рядом с выбором модели присутствует и говорит правду --- */
+    ok('75.1 под выбором модели есть подпись «работает локально в фоне»',
+      /id="modelNote"/.test(html75)
+        && /Модель работает локально в фоне[^<]*прямо здесь, в TarNet/.test(html75),
+      'нет подписи или текст не совпадает');
+    /* Позиционно, а не по длине разрыва: между открытием label и modelNote
+     * лежит пояснительный комментарий, и он мог вырасти в любой момент.
+     * Важно ОТНОШЕНИЕ: подпись находится между <label> и его </label>. */
+    const lblOpen75 = html75.indexOf('<label class="field model-field"');
+    const note75 = html75.indexOf('id="modelNote"');
+    const lblClose75 = html75.indexOf('</label>', note75);
+    ok('75.2 подпись стоит ВНУТРИ поля модели, а не отдельным блоком',
+      lblOpen75 !== -1 && note75 > lblOpen75 && lblClose75 > note75,
+      { lblOpen: lblOpen75, note: note75, close: lblClose75 });
+
+    /* --- 75.3: у подписи есть стиль и она гасится атрибутом hidden --- */
+    ok('75.3 у подписи есть стиль .model-note, и hidden её действительно скрывает',
+      /\.model-note\s*\{/.test(css75) && /\.model-note\[hidden\]\s*\{\s*display:\s*none/.test(css75),
+      'нет стиля или он не гасит hidden');
+
+    /* --- 75.4: подпись гасится на облачной модели, но показывается на локальной --- */
+    ok('75.4 syncModelNote гасит подпись для облачной модели (tier 6), не для локальной',
+      /function syncModelNote\(\)/.test(app75)
+        && /tier === 6/.test(app75)
+        && /note\.hidden = cloud/.test(app75),
+      'нет функции или логика не различает облако/локальную');
+
+    /* --- 75.5: подпись обновляется при смене модели и после загрузки каталога --- */
+    /* Две отдельные регистрации на одно событие — это не ошибка, а решение:
+     * у каждой подписи своя причина жить (см. комментарий в app.js).
+     * Проверяем факт обеих привязок и обновление после загрузки каталога. */
+    ok('75.5 смена модели и загрузка каталога обновляют подпись',
+      /addEventListener\('change', syncModelNote\)/.test(app75)
+        && /syncContourToModel\(\);\s*\n\s*updateShield\(\);/.test(app75)
+        && /updateShield\(\);[\s\S]{0,200}syncModelNote\(\);/.test(app75),
+      'один из путей обновления пропущен');
+
+    /* --- 75.6: установщики не запускают `ollama run` и держат сервер в фоне --- */
+    const sh75 = fs.readFileSync(path.join(__dirname, 'install', 'install.command.tpl'), 'utf8');
+    const bat75 = fs.readFileSync(path.join(__dirname, 'install', 'install.bat.tpl'), 'utf8');
+    ok('75.6 headless Ollama: нет `ollama run`, сервер поднимается в фоне',
+      !/ollama run/.test(sh75) && !/ollama run/.test(bat75)
+        && /nohup "\$OLLAMA_BIN" serve/.test(sh75)
+        && /start \/wait "" "%OLLAMA_SETUP%" \/S/.test(bat75),
+      'найден ollama run или нет фонового запуска');
+    ok('75.7 сервер Ollama прибит к петле: OLLAMA_HOST=127.0.0.1:11434',
+      /OLLAMA_HOST=127\.0\.0\.1:11434 nohup/.test(sh75)
+        && /set "OLLAMA_HOST=127\.0\.0\.1:11434"/.test(bat75),
+      'петля не зафиксирована — модель могла оказаться видна в сети');
+
+    /* --- 75.8: кэш PWA поднят до v54, иначе подпись не доедет до телефона --- */
+    const sw75 = fs.readFileSync(path.join(__dirname, 'app', 'sw.js'), 'utf8');
+    ok('75.8 кэш PWA поднят до v54 — подпись доедет до установленной оболочки',
+      /const CACHE = 'tarnet-app-v54'/.test(sw75),
+      'CACHE не v54');
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

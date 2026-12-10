@@ -1507,7 +1507,20 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
  * Селект модели — единственный контрол в шапке. Рамка делала его похожим
  * на поле формы, хотя это выбор режима. Фон появляется только на hover:
  * до наведения элемент не спорит с содержимым за внимание. */
-.model-field { flex: 0 0 auto; max-width: 260px; }
+.model-field { flex: 0 0 auto; max-width: 260px; display: flex; flex-direction: column; }
+/* Подпись под выбором модели: поясняет, что модель уже работает —
+ * локально на ПК, в фоне, и пробовать её больше негде. Мелкий
+ * приглушённый текст, не спорит с самим селектом за внимание.
+ * Гасится через атрибут hidden, когда выбрана облачная модель. */
+.model-note {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted-2);
+  margin-top: 3px;
+  padding: 0 2px;
+  max-width: 240px;
+}
+.model-note[hidden] { display: none; }
 .model-field select {
   border: 1px solid transparent;
   background: transparent;
