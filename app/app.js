@@ -1434,6 +1434,57 @@ function bubble(role, text) {
   return wrap;
 }
 
+/* Индикатор ожидания (2.31.2).
+ *
+ * ЗАЧЕМ. На домашнем ПК модель на CPU отвечает десятки секунд (замерено 64 с
+ * на `qwen2.5-coder:1.5b`). Всё это время в ленте стоял один символ «…», и
+ * отличить работу от зависшего запроса было нельзя — человек шёл проверять
+ * воркер, хотя тот честно считал.
+ *
+ * ПОЧЕМУ СЧЁТЧИК, А НЕ ТОЛЬКО АНИМАЦИЯ. Точки показывают «живо», но не
+ * отвечают на вопрос «сколько ещё ждать». Секунды растут, и через полминуты
+ * видно, что процесс идёт, а не стоит.
+ *
+ * Возвращает тот же узел, что `bubble`, плюс `__stopThinking`: его обязаны
+ * позвать оба пути завершения — ответ и ошибка. Иначе таймер остался бы
+ * висеть и дописывать в чужой пузырь. */
+function thinkingBubble() {
+  const wrap = bubble('bot', '');
+  const b = wrap.querySelector('.bubble');
+  b.classList.add('thinking');
+
+  const label = document.createElement('span');
+  label.className = 'thinking-label';
+  label.textContent = 'Модель думает';
+
+  /* Три точки отдельными узлами: анимация `content` у псевдоэлемента
+   * поддерживается не во всех движках, а `opacity` — везде. */
+  const dots = document.createElement('span');
+  dots.className = 'thinking-dots';
+  for (let i = 0; i < 3; i++) dots.appendChild(document.createElement('i'));
+
+  const timer = document.createElement('span');
+  timer.className = 'thinking-timer';
+
+  b.appendChild(label);
+  b.appendChild(dots);
+  b.appendChild(timer);
+
+  const started = Date.now();
+  const paint = () => {
+    const s = Math.floor((Date.now() - started) / 1000);
+    timer.textContent = s >= 1 ? `${s} с` : '';
+  };
+  paint();
+  const id = setInterval(paint, 1000);
+
+  wrap.__stopThinking = () => {
+    clearInterval(id);
+    b.classList.remove('thinking');
+  };
+  return wrap;
+}
+
 /* Ответ модели рендерится как markdown; вопрос человека остаётся текстом —
  * иначе он мог бы вставить разметку, и «его» сообщение выглядело бы как
  * сгенерированное. */
@@ -1878,6 +1929,10 @@ function p2pPrecondition({ modelId, selectedTier, body }) {
  * Две копии этих вызовов разошлись бы на первой правке — ровно тот дефект
  * «два пути разбора», который в проекте ловили весь год. */
 function renderAnswerInto(wrap, res, ms, promptText) {
+  /* Сначала гасим индикатор ожидания (2.31.2). Его таймер пишет в тот же
+   * `.bubble`, который сейчас заменит markdown-рендер: без остановки цифры
+   * продолжали бы тикать поверх готового ответа. */
+  if (typeof wrap.__stopThinking === 'function') wrap.__stopThinking();
   if (Number(res.cashback_tar) > 0) addCashback(Number(res.cashback_tar));
   renderBot(wrap, res.response || '(пустой ответ)');
   /* Трасса идёт НАД текстом ответа: сначала «как это сделано», потом сам
@@ -1918,7 +1973,7 @@ async function sendPrompt(prompt, opts = {}) {
     syncSave('user', text);
   }
 
-  const thinking = bubble('bot', '…');
+  const thinking = thinkingBubble();
 
   /* Причина P2P-отката для подсказки под полем. Живёт ВСЮ функцию, а не
    * блок: объявление внутри блока было бы невидимо в ветке рендера ниже,
@@ -2210,6 +2265,9 @@ async function sendPrompt(prompt, opts = {}) {
       $('chatHint').textContent = `⚠️ Причина: ${code || 'deterministic_fallback'} (${why})${detail}`;
     }
   } catch (e) {
+    /* Индикатор гасим ПЕРВЫМ: текст ошибки пишется в тот же `.bubble`, и
+     * тикающие секунды дописывались бы в конец причины отказа. */
+    if (typeof thinking.__stopThinking === 'function') thinking.__stopThinking();
     const b = thinking.querySelector('.bubble');
     if (b) {
       /* details с сервера — человеческая причина, а не код. Голое

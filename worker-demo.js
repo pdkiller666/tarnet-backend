@@ -667,11 +667,44 @@ function ollamaErrorCode(e) {
   return 'OLLAMA_ERROR';
 }
 
+/* Повтор СЕТЕВОГО отказа (2.31.2).
+ *
+ * `fetch failed` — это не ответ Ollama, а его отсутствие: соединение не
+ * установилось. На домашнем ПК так бывает при старте службы, когда Ollama
+ * ещё поднимает `llama-server`: первый запрос падает, второй через несколько
+ * секунд проходит. До этой правки единственный такой отказ сразу уводил
+ * задачу в заглушку «модель на этом ПК не настроена», и человек получал
+ * выдуманный текст на исправной машине.
+ *
+ * Повторяем ТОЛЬКО сетевой отказ, а не HTTP-ошибку. `500`/`404` — это ответ
+ * живой Ollama: через пять секунд он будет тем же, и повтор лишь удлинил бы
+ * ожидание на каждой задаче, ничего не исправив. Живой случай с `500`
+ * (нет `llama-server.exe`) уже обрабатывается отдельной паузой ниже.
+ *
+ * Отмена не ждёт: повтор после CANCEL отложил бы реакцию на «Стоп» на пять
+ * секунд, а человек уже отказался от ответа. */
+/* Пауза читается из окружения по той же причине, что `WS_CONNECT_BUDGET_MS`:
+ * тест обязан проверить сам повтор, не платя за него пятью секундами. */
+const OLLAMA_NET_RETRY_MS = Number(process.env.TARNET_OLLAMA_NET_RETRY_MS || 5000);
+
+async function askOllamaRetrying(prompt, requestedModel, maxTokens, signal, history, tools) {
+  try {
+    return await askOllama(prompt, requestedModel, maxTokens, signal, history, tools);
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
+    if (ollamaErrorCode(e) !== 'OLLAMA_NOT_RUNNING') throw e;
+    log(`Ollama не ответила (${e.message}) — повтор через ${OLLAMA_NET_RETRY_MS / 1000} с`);
+    await sleep(OLLAMA_NET_RETRY_MS);
+    if (signal && signal.aborted) throw e;
+    return await askOllama(prompt, requestedModel, maxTokens, signal, history, tools);
+  }
+}
+
 async function generate(prompt, requestedModel, maxTokens = null, signal = null, history = null, tools = null) {
   let ollamaErr = null;
   if (Date.now() >= ollamaDeadUntil) {
     try {
-      return await askOllama(prompt, requestedModel, maxTokens, signal, history, tools);
+      return await askOllamaRetrying(prompt, requestedModel, maxTokens, signal, history, tools);
     } catch (e) {
       /* Отмена — не поломка бэкенда: не записывать её в паузу Ollama и не
        * переходить на облако по «ошибке». Иначе CANCEL ухудшал бы следующий

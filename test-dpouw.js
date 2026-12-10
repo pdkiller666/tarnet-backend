@@ -14257,6 +14257,133 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     }
   }
 
+  /* ===== 73. Ретрай сетевого отказа Ollama и индикатор ожидания (2.31.2) =====
+   *
+   * Оба дефекта найдены живым прогоном на домашнем ПК, а не чтением:
+   *   — `fetch failed` на старте Ollama сразу уводил задачу в заглушку
+   *     «модель не настроена», хотя через пару секунд модель отвечала;
+   *   — 64 секунды генерации на CPU выглядели как зависший запрос, потому
+   *     что в ленте стоял один символ «…».
+   *
+   * Проверяется ПОВЕДЕНИЕ, а не наличие строк: сервер поднимается по-настоящему,
+   * первый запрос рвётся по сокету, и важно, что второй дошёл и вернул текст. */
+  section('73. Повтор сетевого отказа Ollama, отсутствие повтора на HTTP-ошибке, индикатор ожидания');
+  {
+    const http73 = require('http');
+
+    /* Счётчик обращений к генерации. Живёт в этом процессе, поэтому виден
+     * тесту независимо от того, что решил дочерний воркер. */
+    let chatCalls73 = 0;
+    let mode73 = 'drop-first';
+    const fake73 = http73.createServer((req, res) => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'qwen2.5-coder:1.5b' }] }));
+        return;
+      }
+      chatCalls73++;
+      if (mode73 === 'drop-first' && chatCalls73 === 1) {
+        /* Ровно то, что даёт незапущенная Ollama: соединение не установлено.
+         * Это не HTTP-ответ, поэтому `fetch` бросает `fetch failed`. */
+        req.socket.destroy();
+        return;
+      }
+      if (mode73 === 'http500') {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('llama-server binary not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        message: { content: 'ответ после повтора' },
+        prompt_eval_count: 7,
+        eval_count: 5,
+      }));
+    });
+    const port73 = await freePort();
+    await new Promise((r) => fake73.listen(port73, '127.0.0.1', r));
+
+    const runGen73 = (label) => new Promise((resolve) => {
+      const script73 = `
+        const w = require(${JSON.stringify(path.join(__dirname, 'worker-demo.js'))});
+        w.generate('проверка повтора', 'qwen2.5-coder:1.5b')
+          .then((g) => process.stdout.write('@@OUT@@' + JSON.stringify({ ok: true, gen: g }) + '\\n'))
+          .catch((e) => process.stdout.write('@@OUT@@' + JSON.stringify({ ok: false, err: e.message }) + '\\n'));
+      `;
+      const p73 = spawn(process.execPath, ['-e', script73], {
+        cwd: __dirname,
+        env: {
+          ...process.env,
+          OLLAMA_URL: `http://127.0.0.1:${port73}`,
+          TARNET_WORKER_ADDRESS: '0x' + (RUN + label).padEnd(40, '0').slice(0, 40),
+          OLLAMA_MODEL: 'qwen2.5-coder:1.5b',
+          GROQ_API_KEY: '',
+          OPENROUTER_API_KEY: '',
+          /* Пять секунд паузы в тесте — это пять секунд ожидания без
+           * проверки. Значение приходит из окружения, поэтому проверяется
+           * сам механизм, а не его длительность. */
+          TARNET_OLLAMA_NET_RETRY_MS: '20',
+        },
+      });
+      let buf73 = '';
+      p73.stdout.on('data', (d) => { buf73 += d.toString(); });
+      p73.on('close', () => {
+        const marked = buf73.split('\n').filter((l) => l.startsWith('@@OUT@@'));
+        let parsed = null;
+        try { parsed = marked.length ? JSON.parse(marked[marked.length - 1].slice(7)) : null; } catch (_e) { parsed = null; }
+        resolve({ parsed, dump: buf73.slice(-400) });
+      });
+    });
+
+    try {
+      /* --- 73.1: сетевой отказ повторяется, и ответ приходит --- */
+      chatCalls73 = 0;
+      mode73 = 'drop-first';
+      const r73 = await runGen73('e7');
+      const gen73 = r73.parsed && r73.parsed.ok ? r73.parsed.gen : null;
+      ok('73.1 обрыв соединения повторяется, и ответ модели доходит',
+        Boolean(gen73 && gen73.source !== 'deterministic_fallback'
+          && /ответ после повтора/.test(String(gen73.response || ''))),
+        gen73 ? { source: gen73.source, response: String(gen73.response || '').slice(0, 60) } : r73.dump);
+      ok('73.2 повтор был именно ВТОРЫМ запросом, а не подменой ответа',
+        chatCalls73 === 2, chatCalls73);
+
+      /* --- 73.3: HTTP-ошибка НЕ повторяется ---
+       * Иначе каждая задача с `500` платила бы лишние пять секунд, а ответ
+       * через них был бы тем же самым. */
+      chatCalls73 = 0;
+      mode73 = 'http500';
+      const r73b = await runGen73('e8');
+      const gen73b = r73b.parsed && r73b.parsed.ok ? r73b.parsed.gen : null;
+      ok('73.3 HTTP-ошибка Ollama не повторяется — причина доезжает сразу',
+        chatCalls73 === 1
+          && Boolean(gen73b && gen73b.error === 'OLLAMA_HTTP_ERROR'),
+        { calls: chatCalls73, error: gen73b ? gen73b.error : null });
+    } finally {
+      await new Promise((r) => fake73.close(r));
+    }
+
+    /* --- 73.4–73.7: индикатор ожидания в PWA ---
+     * Проверяется по исходнику, потому что живого браузера в гейте нет.
+     * Это честно узкая проверка: она доказывает, что индикатор ВЫЗВАН в
+     * обоих путях завершения, но не то, как он выглядит на экране. */
+    const app73 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    const css73 = fs.readFileSync(path.join(__dirname, 'app', 'styles.css'), 'utf8');
+    ok('73.4 индикатор ожидания существует и возвращает стоп-функцию',
+      /function thinkingBubble\(\)/.test(app73) && /__stopThinking = \(\) =>/.test(app73),
+      'нет функции или стоп-хука');
+    ok('73.5 лента использует индикатор вместо символа «…»',
+      /const thinking = thinkingBubble\(\);/.test(app73),
+      'sendPrompt всё ещё создаёт пузырь с «…»');
+    ok('73.6 индикатор гасится и на ответе, и на ошибке',
+      /__stopThinking === 'function'\) wrap\.__stopThinking\(\)/.test(app73)
+        && /__stopThinking === 'function'\) thinking\.__stopThinking\(\)/.test(app73),
+      'один из путей завершения не останавливает таймер');
+    ok('73.7 у индикатора есть стили и он не анимируется при prefers-reduced-motion',
+      /\.bubble\.thinking/.test(css73) && /prefers-reduced-motion/.test(css73),
+      'стили отсутствуют');
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {
