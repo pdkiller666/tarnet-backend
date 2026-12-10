@@ -61,7 +61,7 @@ const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
 class WsInbound {
   /* Зависимости внедряются, а не импортируются: server.js уже требует этот
    * модуль, и обратный require дал бы цикл. */
-  constructor({ get, run, all, onResult, onWorkerLost, log } = {}) {
+  constructor({ get, run, all, onResult, onWorkerLost, onWorkerReady, log } = {}) {
     this.get = get || (() => undefined);
     this.run = run || (() => {});
     this.all = all || (() => []);
@@ -72,6 +72,9 @@ class WsInbound {
      * увидит, потому что строка занята. Возврат в 'pending' — единственный
      * способ не потерять работу, которая ещё может быть посчитана. */
     this.onWorkerLost = onWorkerLost || (() => {});
+    /* Что сделать, когда воркер авторизовался: сервер сбрасывает свой
+     * кэш P2P-факта, чтобы /health не отдавал устаревший ноль. */
+    this.onWorkerReady = onWorkerReady || (() => {});
     this.log = log || (() => {});
 
     this.wss = null;
@@ -89,10 +92,23 @@ class WsInbound {
      * stop() обязан рвать ВСЕ upgraded-сокеты, иначе «мы закрыли WS» —
      * неправда ровно для тех соединений, которые не успели стать воркерами. */
     this.sockets = new Set(); // все открытые ws этого сервера
+    /* 
+     * Ожидания answer на WebRTC-offer: taskId → { resolve, timer, addr }.
+     *
+     * ЗАЧЕМ ЗДЕСЬ, А НЕ В server.js. Разрешение ответа приходит кадром в
+     * ТОТ ЖЕ сокет, и разбирает кадры только этот модуль. Хранить ожидание
+     * в сервере значило бы отдать ему половину состояния сокета: он бы не
+     * знал, что воркер отключился, и держал таймер до конца.
+     */
+    this.signals = new Map();
+    this._signalSeq = 0;
     this.stats = {
       connections: 0,
       authenticated: 0,
       rejected: 0,
+      signalsSent: 0,
+      signalsAnswered: 0,
+      signalsLost: 0,
       tasksSent: 0,
       tasksCancelled: 0,
       resultsIn: 0,
@@ -125,6 +141,13 @@ class WsInbound {
   stop() {
     if (this._pingTimer) clearInterval(this._pingTimer);
     this._pingTimer = null;
+    /* Ожидания сигналинга снимаем ДО рватья сокетов: иначе каждый ответил
+     * бы WORKER_DISCONNECTED после закрытия, а успеть может не каждый. */
+    for (const [id, p] of [...this.signals]) {
+      this.signals.delete(id);
+      clearTimeout(p.timer);
+      p.resolve({ ok: false, error: 'SERVER_STOPPING' });
+    }
     for (const [addr, w] of this.workers) {
       try { w.ws.terminate(); } catch (_e) { /* уже мёртв */ }
       this.workers.delete(addr);
@@ -175,6 +198,96 @@ class WsInbound {
       stats: { ...this.stats },
       workers,
     };
+  }
+
+  /* --- WebRTC-сигналинг через уже открытый кадровый канал --- */
+
+  /*
+   * Отдать offer воркеру по его WS и дождаться answer.
+   *
+   * ПОЧЕМУ КАДРОМ ПО /p2p/worker, А НЕ НОВЫМ СОКЕТОМ. Этот сокет уже
+   * авторизован подписанным hello (`_onAuth`) и уже проверен пингом. Второй
+   * сигнальный порт потребовал бы своей аутентификации, своего лимита и
+   * своего сторожа — то есть ещё одного места, где можно ошибиться, ради
+   * того, что уже есть.
+   *
+   * ВОЗВРАТ — промис, а не колбэк: вызывающий — HTTP-обработчик, который
+   * обязан ответить клиенту в том же же запросе, где пришёл offer.
+   *
+   * `taskId` — коррелятор, а не задача: он ничего не записывает в БД и не
+   * оплачивается. Имя выбрано то же (taskId), потому что воркер так уже
+   * называет коррелятор в RESULT/ERROR, и второй термин означал бы два
+   * слова для одного поля.
+   */
+  requestWebrtcAnswer(workerAddress, offer, { timeoutMs = 15000, taskId = null } = {}) {
+    const addr = String(workerAddress || '').toLowerCase();
+    const w = this.workers.get(addr);
+    if (!w || w.ws.readyState !== WebSocket.OPEN) {
+      /* Отрицательный результат, а не исключение: вызывающий имеет путь
+       * отступления (мост libp2p), и исключение заставило бы его ловить. */
+      return Promise.resolve({ ok: false, error: 'NO_WS_WORKER' });
+    }
+    if (!offer || typeof offer.sdp !== 'string' || !offer.sdp) {
+      return Promise.resolve({ ok: false, error: 'BAD_OFFER' });
+    }
+
+    const id = taskId ? String(taskId) : `webrtc-${Date.now().toString(36)}-${++this._signalSeq}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.signals.delete(id);
+        this.stats.signalsLost++;
+        resolve({ ok: false, error: 'WEBRTC_ANSWER_TIMEOUT' });
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+
+      this.signals.set(id, { resolve, timer, addr });
+      const sent = this._send(w.ws, {
+        type: 'WEBRTC_OFFER',
+        taskId: id,
+        offer: { type: String(offer.type || 'offer'), sdp: String(offer.sdp) },
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.signals.delete(id);
+        this.stats.signalsLost++;
+        resolve({ ok: false, error: 'SEND_FAILED' });
+        return;
+      }
+      this.stats.signalsSent++;
+    });
+  }
+
+  _onWebrtcAnswer(ws, frame) {
+    const st = ws._wsAuth;
+    if (!st || !st.authenticated) return this._fail(ws, 'AUTH_REQUIRED');
+    const id = String(frame.taskId || '');
+    const pending = this.signals.get(id);
+    /* Ответ после таймаута — не ошибка: клиент уже получил отказ и ушёл в
+     * HTTP, а сокет жив. Второй AUTH_FAIL тут закрыл бы работающего воркера
+     * за опоздание на секунду. */
+    if (!pending) return undefined;
+    this.signals.delete(id);
+    clearTimeout(pending.timer);
+    this.stats.signalsAnswered++;
+    pending.resolve({
+      ok: frame.ok === true && Boolean(frame.answer && frame.answer.sdp),
+      error: frame.ok === true ? null : (frame.error || 'WEBRTC_ANSWER_REJECTED'),
+      answer: frame.answer || null,
+      candidates_gathered: Boolean(frame.candidates_gathered),
+    });
+    return undefined;
+  }
+
+  /* Воркер ушёл — его ожидания больше не исполнятся. Без этого разрешения
+   * висели бы до таймаута, а HTTP-клиент ждал бы ответа о мёртвом воркере. */
+  _rejectSignalsFor(addr, reason) {
+    for (const [id, p] of [...this.signals]) {
+      if (p.addr !== addr) continue;
+      this.signals.delete(id);
+      clearTimeout(p.timer);
+      this.stats.signalsLost++;
+      p.resolve({ ok: false, error: reason });
+    }
   }
 
   /* --- отправка задачи --- */
@@ -337,6 +450,7 @@ class WsInbound {
 
     if (frame.type === 'AUTH_RESPONSE') return this._onAuth(ws, frame);
     if (frame.type === 'RESULT') return this._onResult(ws, frame);
+    if (frame.type === 'WEBRTC_ANSWER') return this._onWebrtcAnswer(ws, frame);
     if (frame.type === 'ERROR') return this._onError(ws, frame);
     if (frame.type === 'PONG') return this._touch(ws);
     if (frame.type === 'PRESENCE') return this._onPresence(ws, frame);
@@ -453,6 +567,11 @@ class WsInbound {
       heartbeat_ms: PING_INTERVAL_MS,
     });
     this.log(`ws: воркер ${workerAddress.slice(0, 10)}… подключён`);
+    /* Свежий факт сразу, а не через 15 с кэша `p2pStatusFact`. Иначе человек
+     * запускает воркер и в ту же секунду шлёт задачу, а /health ещё
+     * отдаёт `active_p2p_workers: 0` из прошлого ответа — и браузерный
+     * `p2pPrecondition` отказывает при живом воркере. */
+    try { this.onWorkerReady(workerAddress); } catch (_e) { /* не критично */ }
     return undefined;
   }
 
@@ -530,6 +649,7 @@ class WsInbound {
     if (w && w.ws === ws) {
       this._releaseInflight(st.address, w);
       this.workers.delete(st.address);
+      this._rejectSignalsFor(st.address, 'WORKER_DISCONNECTED');
     }
   }
 
@@ -602,6 +722,7 @@ class WsInbound {
         this._releaseInflight(addr, w);
         this._safeTerminate(w.ws);
         this.workers.delete(addr);
+        this._rejectSignalsFor(addr, 'WORKER_DISCONNECTED');
         continue;
       }
       try { w.ws.ping(); } catch (_e) { /* закрытие придёт в close */ }

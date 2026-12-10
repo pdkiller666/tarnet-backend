@@ -117,6 +117,32 @@ async function p2pStatusFact() {
       };
     }
   } catch (_e) { /* responded:false — состояние НЕИЗВЕСТНО, а не «пусто» */ }
+
+  /* ВОРКЕРЫ НА WS (2.30.0).
+   *
+   * `worker_addresses` у моста — это только пиры libp2p с открытым каналом
+   * задач. Воркер на ПК держит сокет `/p2p/worker` и в мост не виден вовсе.
+   * Пока их не считали, /health на VPS с живым воркером отдавал
+   * `active_p2p_workers: 0`, и `p2pPrecondition` в браузере отказывал ещё
+   * ДО попытки соединения — та самая «молчаливая дверь», только с другой
+   * стороны.
+   *
+   * Почему СЛОЖЕНИЕ, а не «взять большее»: это разные узлы и разные пути
+   * доставки, и «сколько могут принять» — сумма, а не максимум.
+   * Считаем только живые сокеты: `snapshot().workers` уже отбрасывает
+   * удалённые из Map при закрытии. */
+  const wsCount = (() => {
+    try { return wsInbound.snapshot().workers.length; } catch (_e) { return 0; }
+  })();
+  if (wsCount > 0) {
+    value.channels = (value.channels === null ? 0 : value.channels) + wsCount;
+    /* Если мост молчит, но WS-воркеры есть — состояние известно частично:
+     * сказать `null` значило бы «не знаю», хотя воркер точно есть. */
+    value.responded = true;
+    value.ws_channels = wsCount;
+  } else {
+    value.ws_channels = 0;
+  }
   _p2pCache = { at: now, value };
   return value;
 }
@@ -7599,7 +7625,64 @@ app.get('/p2p/discover', async (req, res) => {
     { timeoutMs: 15000 }
   );
 
+  /* --- WS-воркеры (2.30.0) ---
+   *
+   * ПОЧЕМУ ИХ НАДО ДОБАВЛЯТЬ ЗДЕСЬ. `discover` ищет ПРОВАЙДЕР-ЗАПИСИ DHT, а
+   * воркер на ПК держит только сокет `/p2p/worker` и в DHT ничего не
+   * публикует. Без этого слияния клиент получал `workers: []` — то есть
+   * «воркеров нет» при живом воркере — и уходил в HTTP, ни разу не
+   * попробовав WebRTC.
+   *
+   * СЕМЕЙСТВО СРАВНИВАЕТСЯ БЕЗ ТЕГА (`qwen2.5-coder:1.5b` →
+   * `qwen2.5-coder`): правило то же, что в `p2p-node/worker-record.js`.
+   * Копия здесь потому, что тот файл ESM и тянет node-модули, а
+   * нормализация — три строки; расхождение проверяет тест блока 43.
+   */
+  const familyOf = (name) => {
+    const raw = String(name || '').trim();
+    if (!raw) return '';
+    const i = raw.lastIndexOf(':');
+    if (i <= 0) return raw;
+    const tag = raw.slice(i + 1);
+    if (!tag || /[\s/]/.test(tag)) return raw;
+    return raw.slice(0, i);
+  };
+  const wantFamily = familyOf(model);
+  const wsWorkers = (wsInbound.snapshot().workers || [])
+    .filter((w) => w && w.workerAddress && w.model && familyOf(w.model) === wantFamily)
+    .map((w) => ({
+      peerId: null,
+      workerAddress: String(w.workerAddress),
+      /* `capabilities` в той же форме, что у DHT-записей: клиент читает
+       * одну форму, а не две. `modelFamilies` — массив, как в record. */
+      capabilities: { modelFamilies: [familyOf(w.model)], deviceClass },
+      /* Источник назван явно: без него нельзя отличить «нашёл в DHT» от
+       * «сидит на WS», а это разные сети и разные причины отказа. */
+      source: 'ws',
+      model: w.model,
+    }));
+
   if (!r || r.ok !== true) {
+    /* Если мост лёг, но WS-воркеры есть — это НЕ «воркеров нет»: P2P через
+     * WS работает без DHT вообще. Отдаём их и говорим про мост отдельно. */
+    if (wsWorkers.length) {
+      return res.json({
+        ok: true,
+        action: 'discover',
+        model,
+        deviceClass,
+        workers: wsWorkers,
+        found: wsWorkers.length,
+        found_ws: wsWorkers.length,
+        providers: 0,
+        truncated: false,
+        rejected: [],
+        cached: [],
+        cid: null,
+        elapsed_ms: null,
+        dht_error: (r && r.error) || 'P2P_BRIDGE_UNAVAILABLE',
+      });
+    }
     /* 503 для «мост не отвечает» и «libp2p выключен», 500 для остального:
      * первое — состояние инфраструктуры, второе — сбой запроса. */
     const infra = !r || r.error === 'LIBP2P_OFF' || r.error === 'P2P_BRIDGE_UNAVAILABLE';
@@ -7614,6 +7697,8 @@ app.get('/p2p/discover', async (req, res) => {
     });
   }
 
+  const dhtWorkers = Array.isArray(r.workers) ? r.workers : [];
+
   res.json({
     ok: true,
     action: 'discover',
@@ -7622,8 +7707,13 @@ app.get('/p2p/discover', async (req, res) => {
     /* Найдено ЧЕРЕЗ DHT. Список `cached` намеренно отдельно: это записи,
      * пришедшие по gossipsub, а не найденные поиском, и склеивать их в
      * один список значило бы выдать кэш за результат DHT. */
-    workers: Array.isArray(r.workers) ? r.workers : [],
-    found: Array.isArray(r.workers) ? r.workers.length : 0,
+    workers: [...dhtWorkers, ...wsWorkers],
+    /* Раздельные счётчики: `found` — всего кандидатов в ответе, а
+     * `providers` остаётся числом ПРОВАЙДЕР-ЗАПИСЕЙ DHT. Слить их в одно
+     * значило бы показать «в DHT 1 узел», когда там ноль, а один сидит на
+     * WS — то же враньё про источник, что уже стошло дня в 2.28.1. */
+    found: dhtWorkers.length + wsWorkers.length,
+    found_ws: wsWorkers.length,
     providers: r.providers ?? 0,
     truncated: Boolean(r.truncated),
     rejected: Array.isArray(r.rejected) ? r.rejected : [],
@@ -7713,6 +7803,53 @@ app.post('/p2p/signal', async (req, res) => {
   /* `taskId` обязателен: мост сопоставляет ответ с ожиданием только по
    * нему, а анонимную полосу принимает лишь `pong`. */
   const taskId = `webrtc-${crypto.randomBytes(6).toString('hex')}`;
+
+  /* --- 2.30.0: воркер, подключённый по WS ---
+   *
+   * ПОЧЕМУ ЭТО ПЕРВАЯ ВЕТКА, А НЕ ЕЩЁ ОДНА ПОПЫТКА ПОСЛЕ МОСТА. Мост ищет
+   * воркер по каналу задач libp2p, а воркер на ПК/браузере держит сокет
+   * `/p2p/worker` и в DHT не публикуется. Отправить его offer через мост
+   * нельзя ни разу — там его просто нет. Поэтому «по WS, а иначе мост» —
+   * не оптимизация, а единственный порядок, при котором оба типа воркеров
+   * получают offer.
+   *
+   * ОШИБКУ WS-ВЕТКИ НЕ ПРЯЧЕМ ЗА МОСТОМ. Если воркер есть в WS и не дал
+   * answer, тихий переход в мост превратил бы реальный отказ в «WebRTC
+   * сейчас не поднять» без причины — то же молчание, от которого мы
+   * избавлялись в 2.29.38. */
+  if (wsInbound.has(address)) {
+    const r = await wsInbound.requestWebrtcAnswer(address, {
+      type: String(offer.type), sdp: String(offer.sdp),
+    }, { timeoutMs: 15000, taskId });
+
+    if (r && r.ok === true && r.answer && r.answer.sdp) {
+      return res.json({
+        ok: true,
+        action: 'signal',
+        taskId,
+        address,
+        peerId: wantPeer || null,
+        answer: { type: r.answer.type, sdp: r.answer.sdp },
+        candidatesGathered: Boolean(r.candidates_gathered),
+        /* via — чтобы в логе было видно, КУДА ушёл offer. Без него
+         * «WebRTC не поднялся» снова требует догадок. */
+        via: 'ws',
+      });
+    }
+
+    const err = (r && r.error) || 'NO_ANSWER';
+    return res.status(err === 'WEBRTC_ANSWER_TIMEOUT' ? 504 : 502).json({
+      ok: false,
+      error: err,
+      taskId,
+      address,
+      via: 'ws',
+      detail: err === 'WEBRTC_ANSWER_TIMEOUT'
+        ? 'воркер по WS не ответил answer за 15 с'
+        : 'воркер по WS отказал в offer (см. error)',
+    });
+  }
+
   const reply = await p2pBridge.task(
     { action: 'webrtc-offer', taskId, offer: { type: String(offer.type), sdp: String(offer.sdp) } },
     { timeoutMs: 15000, address },
@@ -8650,6 +8787,9 @@ function decryptWithKey(blob, key) {
 const wsInbound = createWsInbound({
   get, run, all,
   log: (msg) => console.log(msg),
+  /* Сброс кэша P2P-факта: активный воркер должен быть виден в /health сразу,
+   * а не через 15 с — иначе браузер отказывает в P2P по устаревшему нулю. */
+  onWorkerReady: () => { _p2pCache = { at: 0, value: null }; },
   /* Результат из WS разбирается ТОЙ ЖЕ функцией, что и HTTP /worker/submit:
    * иначе подписавшийся воркер получал бы более мягкие правила (без проверки
    * модели, без TTL) — см. комментарий у ingestWorkerResult. */

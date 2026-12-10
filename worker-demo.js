@@ -29,6 +29,10 @@ const readline = require('readline');
  * p2p-процесс живёт отдельно, потому что libp2p — 105 МБ, а сборка
  * воркера запрещает внешние пакеты. */
 const http = require('http');
+/* pathToFileURL — только для WebRTC-веток 2.30.0: `p2p-node/*` — ESM, а этот
+ * файл CJS. Динамический `import()` работает в CJS без правок сборки, но
+ * принимать ему нужно URL, а не путь. */
+const { pathToFileURL } = require('url');
 /* Дочерний процесс для libp2p (2.22.6). `spawn`, а не `fork`: p2p-воркер —
  * ESM-модуль (`"type": "module"`), и `fork` с его IPC-каналом потребовал бы
  * общего протокола сообщений, которого нет. Нам нужно только запустить его
@@ -1102,6 +1106,99 @@ function wsSend(obj) {
   }
 }
 
+/* ---------- WebRTC-offer по WS (2.30.0) ----------
+ *
+ * ЧТО ЗДЕСЬ БЫЛО НЕ ТАК. Клиент с 2.29.10 умеет полный P2P-путь
+ * (`discover → DataChannel → модели → грант → settle`), а воркер на ПК умел
+ * только кадры `TASK`/`CANCEL` и на `WEBRTC_OFFER` не отвечал вообще. Поэтому
+ * P2P не работал НИ РАЗУ не из-за сети: вторую половину рукопожатия просто
+ * никто не написал.
+ *
+ * ПОЧЕМУ МОДУЛИ ГРУЗЯТСЯ ДИНАМИЧЕСКИ. `p2p-node/webrtc-peer.js` и
+ * `task-handler.js` — ESM и тянут `werift` (он лежит только в
+ * `p2p-node/node_modules`). Статический импорт сломал бы сборку воркера в
+ * один файл и установку без зависимостей. Если модулей рядом нет (архивный
+ * `/download/worker.js`), воркер ЧЕСТНО отвечает
+ * `WEBRTC_UNAVAILABLE_ON_WORKER`, а клиент уходит в HTTP — не молчит.
+ *
+ * ПОЧЕМУ `werift`, А НЕ БРАУЗЕРНЫЙ `RTCPeerConnection`. Воркер — Node-процесс,
+ * у него нет WebRTC API. `werift` — тот же аппарат на чистом JS, уже
+ * проверенный в 2.28.4 и в `p2p-node/test/webrtc-test.js`.
+ */
+let p2pWebrtc = null;
+let p2pWebrtcLoading = null;
+
+function loadP2pWebrtc() {
+  if (p2pWebrtc) return Promise.resolve(p2pWebrtc);
+  if (p2pWebrtcLoading) return p2pWebrtcLoading;
+  p2pWebrtcLoading = (async () => {
+    const dir = path.join(__dirname, 'p2p-node');
+    const peer = await import(pathToFileURL(path.join(dir, 'webrtc-peer.js')).href);
+    const grants = await import(pathToFileURL(path.join(dir, 'task-grant.js')).href);
+    const tasks = await import(pathToFileURL(path.join(dir, 'task-handler.js')).href);
+
+    /* Грант проверяется ТЕМ ЖЕ модулем, что у P2P-воркера: второй разбор
+     * подписи разошёлся бы с первым на первой же правке контракта. */
+    const store = new grants.NonceStore();
+    const handle = tasks.createTaskHandler({
+      store,
+      /* Модели с дайджестом: он нужен клиенту для гранта, и это же — проверка
+       * «модель реально есть». */
+      models: ollamaModelsWithDigest,
+      execute: async ({ prompt, model, maxTokens }) => {
+        try {
+          const g = await generate(prompt, model, maxTokens);
+          return { ok: true, payload: g.response, usage: g.usage };
+        } catch (e) {
+          /* Отмена не должна выглядеть сбоем модели: у клиента для неё свой
+           * код, и `task-handler` разделяет их по `reason`. */
+          return { ok: false, reason: e && e.message ? e.message : 'generate_failed' };
+        }
+      },
+      seed: loadOrCreateSeed(),
+      workerAddress: WORKER,
+      log,
+    });
+
+    p2pWebrtc = { peer, handle };
+    return p2pWebrtc;
+  })();
+  return p2pWebrtcLoading.catch((e) => {
+    /* Сброс, чтобы следующая попытка не получила тот же отклонённый промис
+     * навсегда: пакет могли доставить после старта. */
+    p2pWebrtcLoading = null;
+    throw e;
+  });
+}
+
+async function onWebrtcOffer(frame) {
+  const taskId = String(frame.taskId || '');
+  const offer = frame.offer || {};
+  const reply = (obj) => wsSend({ type: 'WEBRTC_ANSWER', taskId, ...obj });
+
+  let mods;
+  try {
+    mods = await loadP2pWebrtc();
+  } catch (e) {
+    log(`WEBRTC_OFFER ${taskId}: модули WebRTC недоступны (${e.message})`);
+    return reply({ ok: false, error: 'WEBRTC_UNAVAILABLE_ON_WORKER', detail: e.message });
+  }
+
+  const res = await mods.peer.answerOffer(offer, { log, onMessage: mods.handle });
+  if (!res || res.ok !== true) {
+    const error = (res && res.error) || 'WEBRTC_FAILED';
+    log(`WEBRTC_OFFER ${taskId}: отказ (${error})`);
+    return reply({ ok: false, error });
+  }
+
+  log(`WEBRTC_OFFER ${taskId}: answer готов (${res.id})`);
+  return reply({
+    ok: true,
+    answer: res.answer,
+    candidates_gathered: Boolean(res.candidates_gathered),
+  });
+}
+
 function onWsTask(task) {
   wsTaskChain = wsTaskChain.then(async () => {
     const out = await runTask(task, 'ws');
@@ -1245,6 +1342,10 @@ function connectWs(budgetMs = WS_CONNECT_BUDGET_MS) {
         return finish(false);
       }
       if (frame.type === 'TASK') return onWsTask(frame.task || {});
+      /* 2.30.0: offer от браузера через сервер. Не через очередь задач:
+       * рукопожатие — не работа модели, и ждать за ней в `wsTaskChain` значит
+       * держать человека без ответа всё время генерации чужой задачи. */
+      if (frame.type === 'WEBRTC_OFFER') return onWebrtcOffer(frame);
       /* CANCEL от сервера: проигравшая ветка роя больше не нужна.
        * Обрабатываем вне очереди wsTaskChain — отмена по определению про
        * ту задачу, которая СЕЙЧАС считается, и ждать её окончания значило

@@ -8720,6 +8720,60 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
           badSig43?.error || 'нет AUTH_FAIL');
         try { sock43c.close(); } catch (_e) { /* уже закрыт */ }
 
+        /* --- 43.6g–43.6j: вторая половина двери WebRTC (2.30.0).
+         *
+         * ПОЧЕМУ ЭТО НЕ «ТЕСТ НА ПОЛЕ». До 2.30.0 `webrtc-client.js` умел
+         * полный P2P-путь, а воркер на WEBRTC_OFFER не отвечал вовсе, и
+         * `discover` не видел WS-воркеров. Каждая из трёх частей по
+         * отдельности выглядела рабочей, а рукопожатие не складывалось
+         * НИКОГДА. Здесь проверяется СТЫК: discover отдаёт WS-воркера,
+         * /p2p/signal доставляет offer кадром в его сокет, answer
+         * возвращается клиенту. Без настоящего сокета это не проверить. */
+        const disc43 = await api('/p2p/discover?model=' + encodeURIComponent('test-model-43'));
+        const discHit43 = (disc43.body && Array.isArray(disc43.body.workers))
+          ? disc43.body.workers.find((x) => String(x.workerAddress).toLowerCase() === w43.toLowerCase())
+          : null;
+        ok('43.6g discover видит воркера, подключённого по WS',
+          disc43.status === 200 && Boolean(discHit43) && disc43.body.found_ws >= 1,
+          { status: disc43.status, found_ws: disc43.body?.found_ws, err: disc43.body?.error });
+
+        /* Живой воркер обязан быть виден в /health сразу после рукопожатия:
+         * `p2pPrecondition` в браузере читает именно это число. */
+        const h43 = (await api('/health')).body || {};
+        ok('43.6h /health считает WS-воркера в active_p2p_workers',
+          Number(h43.active_p2p_workers) >= 1,
+          { active_p2p_workers: h43.active_p2p_workers, ws: h43.ws_channels });
+
+        /* Полный обмен SDP по кадровому каналу. SDP здесь минимальный и
+         * невалидный для ICE — проверяется ДОСТАВКА, а не соединение: живое
+         * соединение требует werift и уже покрыто `p2p-node/test/webrtc-test.js`. */
+        const offerFrame43 = waitFrame(sock43, 'WEBRTC_OFFER', 8000);
+        const sigP43 = api('/p2p/signal', 'POST', {
+          workerAddress: w43,
+          offer: { type: 'offer', sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' },
+        });
+        const gotOffer43 = await offerFrame43;
+        ok('43.6i /p2p/signal доставляет WEBRTC_OFFER кадром в сокет воркера',
+          Boolean(gotOffer43 && gotOffer43.taskId && gotOffer43.offer && gotOffer43.offer.sdp),
+          gotOffer43 ? { taskId: gotOffer43.taskId } : 'кадр не пришёл');
+
+        /* Воркер отвечает так, как это делает `onWebrtcOffer`. */
+        if (gotOffer43) {
+          sock43.send(JSON.stringify({
+            type: 'WEBRTC_ANSWER',
+            taskId: gotOffer43.taskId,
+            ok: true,
+            answer: { type: 'answer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' },
+            candidates_gathered: true,
+          }));
+        }
+        const sigRes43 = await sigP43;
+        ok('43.6j /p2p/signal возвращает answer воркера (via ws)',
+          sigRes43.status === 200 && sigRes43.body?.ok === true && sigRes43.body?.via === 'ws'
+            && typeof sigRes43.body?.answer?.sdp === 'string'
+            && sigRes43.body.answer.sdp.includes('o=- 2 2'),
+          { status: sigRes43.status, via: sigRes43.body?.via, err: sigRes43.body?.error });
+
         try { sock43.close(); } catch (_e) { /* уже закрыт */ }
         /* Дать серверу снять сокет из реестра до следующих проверок. */
         await new Promise((r) => setTimeout(r, 300));

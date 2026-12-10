@@ -1,3 +1,56 @@
+## 10.12.2026 — Вторая половина двери WebRTC: воркер отвечает на offer, discover видит WS-воркера (`2.30.0`)
+
+**Что случилось.** Владелец спросил, почему в проде ни разу не было
+`dispatchedVia='p2p'`. Ответ пришлось собирать по частям, и части не сходились:
+`app/webrtc-client.js` собирал offer и знал весь путь; `/p2p/signal` принимал
+offer и отдавал его мосту, полагая, что воркер найдётся в DHT; воркер держал
+сокет на `/p2p/worker`, понимал `TASK`/`CANCEL`/`MODELS`/auth — и
+**`WEBRTC_OFFER` не понимал вовсе**. Дальше выяснилось, что и `discover`
+возвращал `found: 0` при живом воркере: WS-воркер не публикует запись в DHT, а
+`discovery-client.js` спрашивал только DHT.
+
+**Почему это не «одна недописанная функция».** Каждая проверка по отдельности
+была зелёной: клиент собирал offer, сервер его принимал, воркер держал сокет.
+Не было проверки ПЕРЕСЕЧЕНИЯ — той, что пересекает стык между частями. Механизм
+из трёх работающих частей, не соединённых между собой, не работает ни разу, и
+ни один из трёх наборов этого не показывал.
+
+**Что сделано.**
+- `ws-inbound.js`: карта ожиданий `this.signals` (`taskId → resolve/timer/addr`),
+  счётчики `signalsSent/signalsAnswered/signalsLost`,
+  `requestWebrtcAnswer(workerAddress, offer, {timeoutMs, taskId})` → Promise,
+  `_onWebrtcAnswer(ws, frame)` на кадр `WEBRTC_ANSWER`, `_rejectSignalsFor(addr,
+  reason)` в `_drop`, sweep и `stop()` (`WORKER_DISCONNECTED`/`SERVER_STOPPING`).
+  До правки ответ воркера некуда было положить, а ожидание при обрыве висело
+  до таймаута.
+- `server.js`: `/p2p/signal` первой веткой обслуживает WS-воркера кадром
+  (`via:'ws'`), мост — только если сокета нет; `/p2p/discover` склеивает
+  `dhtWorkers` + `wsWorkers` по общей `normalizeModelFamily`, отдаёт `found_ws`,
+  а отказ моста при живых сокетах — `ok` с `dht_error`, а не пустоту;
+  `p2pStatusFact` считает WS-воркеров и отдаёт `ws_channels`.
+- `worker-demo.js`: ленивая загрузка ESM `p2p-node/webrtc-peer.js` и
+  `p2p-node/task-handler.js` через `pathToFileURL`; `onWebrtcOffer(frame)` зовёт
+  `answerOffer(offer, {log, onMessage})` и отвечает `WEBRTC_ANSWER`. Нет
+  модулей — честный `WEBRTC_UNAVAILABLE_ON_WORKER`, а не молчание.
+- `onWorkerReady` в `createWsInbound`: сброс кэша P2P-факта в момент
+  авторизации — иначе `/health` отдавал бы `active_p2p_workers: 0` ещё 15 с, и
+  браузер отказывал бы в P2P по устаревшему нулю.
+
+**Проверено.** Четыре проверки на живом сокете (блок 43):
+`43.6g` `discover` отдаёт WS-воркера (`found_ws ≥ 1`); `43.6h` `/health` считает
+его в `active_p2p_workers`; `43.6i` `/p2p/signal` доставляет `WEBRTC_OFFER`
+кадром в сокет; `43.6j` `WEBRTC_ANSWER` возвращается клиенту с `via:'ws'`.
+`node test-dpouw.js --test` → **1525 ✅ / 0 ❌** (было 1521). Полный гейт —
+**1697 ✅ / 0 ❌** в десяти наборах (было 1693).
+
+**Что это НЕ доказывает.** Живого ICE-соединения в браузере: SDP в проверке
+минимальный и для ICE невалиден — проверена доставка кадра, само соединение
+покрыто `p2p-node/test/webrtc-test.js` (werift). Симметричный NAT по-прежнему
+требует TURN (`iceServers: []`). `dispatchedVia='p2p'` появится только после
+первого боевого прогона из браузера владельца.
+
+---
+
 ## 09.12.2026 — Транспорт доезжает до чека, причина отказа P2P — в консоль (`2.29.38`)
 
 **Что случилось.** Владелец попросил две вещи по конкретной задаче
