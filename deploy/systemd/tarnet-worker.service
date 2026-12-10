@@ -32,6 +32,20 @@ Environment=TARNET_TIER=nano
 Environment=TARNET_POLL_MS=2000
 Environment=OLLAMA_URL=http://127.0.0.1:11434
 
+# Фиксированный диапазон UDP-портов для ICE/WebRTC (Этап 10).
+#
+# БЕЗ НЕГО werift берёт эфемерный порт ядра (на проде был 49908),
+# и открыть его в UFW заранее нельзя — порт меняется на каждом
+# соединении. Воркер за `deny incoming` собирает host-кандидаты
+# на недоступный снаружи порт: сигналинг по WS/443 заканчивается
+# успешно (answer есть), а DataChannel не открывается НИКОГДА.
+# Снаружи это выглядит как «WebRTC нестабилен», а не как фаервол.
+#
+# Значения обязаны совпадать с правилами `ufw allow 41000:41010/udp`.
+# Минимум и максимум именно РАЗНЫЕ: werift отвергает min === max.
+Environment=TARNET_ICE_PORT_MIN=41000
+Environment=TARNET_ICE_PORT_MAX=41010
+
 # ВНИМАНИЕ: WORKER_TASK_TTL_MS здесь НЕ ставится намеренно. Переменную читает
 # сервер, а не воркер (`grep -c WORKER_TASK_TTL_MS worker-demo.js` → 0).
 # Она живёт в `tarnet.service`.

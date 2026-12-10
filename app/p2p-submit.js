@@ -169,7 +169,23 @@
    */
   async function submitOverP2p(opts) {
     const o = opts || {};
-    const deps = o.deps || {};
+    /* ДЕФОЛТЫ ИЗ `window`, А НЕ ПУСТОЙ ОБЪЕКТ.
+     *
+     * `deps` — шов для теста §72, но в браузере его никто не передаёт:
+     * `app.js` зовёт `submitOverP2p({prompt, modelId, tier, …})`, а модули
+     * уже лежат в `window` (их грузят тегами <script>: webrtc-client.js,
+     * grant-sign.js/settle-client.js). Пока здесь стоял `o.deps || {}`,
+     * настоящий вызов из интерфейса получал пустоту и отвечал
+     * `NO_WEBRTC_MODULE` ещё до discover — P2P-ветка не могла сработать
+     * ни разу с 2.29.37, а её откат на HTTP с `NO_WEBRTC_MODULE` читался
+     * как «воркер не найден» и уводил диагностику в сеть вместо кода.
+     * Порядок загрузки тегов значения не имеет: читаем в момент вызова. */
+    const win = typeof window !== 'undefined' ? window : null;
+    const deps = o.deps || {
+      webrtc: win ? win.TarNetWebRTC : null,
+      grant: win ? win.TarNetGrant : null,
+      settle: win ? win.TarNetSettle : null,
+    };
     const webrtc = deps.webrtc;
     const grantMod = deps.grant;
     const settle = deps.settle;

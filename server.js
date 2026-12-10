@@ -1772,6 +1772,14 @@ CREATE TABLE IF NOT EXISTS approvals (
      * `POST /inference` с этой моделью отвечал 400 unknown_model, хотя
      * воркер считал ею же. Это НЕ алиас `qwen2.5-coder-7b` — другая модель
      * (1.5B против 7B), поэтому отдельная строка, а не синоним. */
+    /* 0.5b — НЕ алиас 1.5b, а отдельная модель, и строка нужна именно
+     * такой: на VPS (1 vCPU / 961 MB) drop-in `10-vps-nano.conf` ставит
+     * `TARNET_MODEL=qwen2.5-coder:0.5b`, и воркер объявляет ЕЁ в
+     * `/worker/status`. Пока строки не было, каталог `/models` предлагал
+     * только 1.5b, а воркер матчится по точному id — задача с 1.5b
+     * уходила в "модели нет на воркере", а 0.5b нельзя было выбрать в UI
+     * вообще. Внешне это выглядело как "воркер есть, а P2P не работает". */
+    ['qwen2.5-coder:0.5b', 'local', 1, 32768, 0, 0, -1, -1, 'code,agentic', 0.5, 1, 1, 'apache-2.0', 1, null],
     ['qwen2.5-coder:1.5b', 'local', 1, 32768, 0, 0, -1, -1, 'code,agentic', 1, 1, 1, 'apache-2.0', 1, null],
     ['qwen2.5-coder-7b', 'local', 2, 32768, 0, 0, -1, -1, 'code,agentic', 8, 1, 1, 'apache-2.0', 1, null],
     ['openrouter/qwen3-coder', 'openrouter', 6, 262144, 0, 0, 20, 200, 'code,long-context', 0, 1, 1, 'apache-2.0', 1, 'https://openrouter.ai/models'],

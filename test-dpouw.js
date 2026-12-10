@@ -2574,6 +2574,13 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
   ok('каталог содержит дефолтную модель воркера qwen2.5-coder:1.5b',
     (models ?? []).some(m => m.modelId === 'qwen2.5-coder:1.5b'),
     (models ?? []).map(m => m.modelId));
+  /* 0.5b — модель, которую объявляет ПРОД-воркер (`10-vps-nano.conf` →
+   * `TARNET_MODEL=qwen2.5-coder:0.5b`). Без строки в каталоге её нельзя
+   * выбрать в UI, и клиент не может совпасть с воркером по modelId —
+   * снаружи это выглядит как «воркер жив, а P2P не работает». */
+  ok('каталог содержит модель прод-воркера qwen2.5-coder:0.5b',
+    (models ?? []).some(m => m.modelId === 'qwen2.5-coder:0.5b'),
+    (models ?? []).map(m => m.modelId));
   ok('count совпадает с длиной массива',
     modelsRes.body?.count === models?.length, modelsRes.body?.count);
 
@@ -14159,6 +14166,40 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     ok('72.23 app.js не отправляет облачную модель в P2P (Tier 6 исключён)',
       /function p2pPrecondition/.test(app72) && /CLOUD_MODEL/.test(app72),
       'гейт есть');
+
+    /* ---- вызов БЕЗ deps: так зовёт app.js ----
+     *
+     * ЭТОЙ ПРОВЕРКИ НЕ ХВАТАЛО, И ДЕФЕКТ ПРОЖИЛ НАСТОЯЩИЕ ВЕРСИИ. Все 72.x
+     * выше передают `deps` вручную, а `app.js` — не передаёт: модули уже
+     * лежат в `window`, их грузят теги <script>. Пока в `submitOverP2p` стоял
+     * `o.deps || {}`, каждый настоящий клик по «Отправить» получал
+     * `NO_WEBRTC_MODULE` до discover: P2P-ветка не могла сработать ни разу,
+     * а откат на HTTP с этой причиной читался как «воркер не найден».
+     * Тест ловил только инъектированный путь, поэтому был зелёным. */
+    const savedWindow = global.window;
+    try {
+      let uiConnectCalls = 0;
+      global.window = {
+        TarNetWebRTC: { async connect() { uiConnectCalls++; return { ok: false, error: 'REACHED_CONNECT' }; } },
+        TarNetGrant: { signGrant() {} },
+        TarNetSettle: { runTask() {} },
+      };
+      const rUi = await submitMod.submitOverP2p({
+        prompt: 'как в app.js', modelId: 'qwen2.5-coder:0.5b', tier: 'base',
+      });
+      ok('72.24 без deps берёт модули из window (реальный вызов app.js доходит до канала)',
+        rUi.ok === false && rUi.reason === 'REACHED_CONNECT' && uiConnectCalls === 1, rUi);
+
+      delete global.window;
+      const rNoWin = await submitMod.submitOverP2p({
+        prompt: 'как в app.js', modelId: 'qwen2.5-coder:0.5b', tier: 'base',
+      });
+      ok('72.25 без window и без deps по-прежнему машинный NO_WEBRTC_MODULE',
+        rNoWin.ok === false && rNoWin.reason === 'NO_WEBRTC_MODULE', rNoWin);
+    } finally {
+      if (savedWindow === undefined) delete global.window;
+      else global.window = savedWindow;
+    }
   }
 
   console.log('\n' + '─'.repeat(50));

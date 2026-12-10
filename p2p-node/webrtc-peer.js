@@ -45,6 +45,31 @@ let counter = 0
 
 const DEFAULT_GATHER_TIMEOUT_MS = 8000
 
+/**
+ * Диапазон UDP-портов для ICE, заданный снаружи.
+ *
+ * ЗАЧЕМ. Без него werift берёт эфемерный порт ядра (на проде это был
+ * 49908), и открыть его в фаерволе заранее нельзя: порт меняется при
+ * каждом соединении. Воркер за UFW с `deny incoming` тогда собирает
+ * host-кандидаты на порт, который снаружи недоступен, — сигналинг
+ * заканчивается успешно (answer едет по WS), а DataChannel не
+ * поднимается никогда. Проверка «signaling ok» при этом зелёная, поэтому
+ * дефект выглядит как «WebRTC нестабилен», а не как закрытый порт.
+ *
+ * `min === max` werift отвергает явно («should not be same value»),
+ * поэтому диапазон именно из двух чисел, и незаданный env оставляет
+ * прежнее поведение (эфемерный порт) — локально и в тестах ничего не
+ * меняется.
+ */
+function icePortRangeFromEnv() {
+  const min = Number(process.env.TARNET_ICE_PORT_MIN || 0)
+  const max = Number(process.env.TARNET_ICE_PORT_MAX || 0)
+  if (!min || !max) return undefined
+  if (!Number.isInteger(min) || !Number.isInteger(max)) return undefined
+  if (min < 1 || max > 65535 || min >= max) return undefined
+  return [min, max]
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
@@ -91,7 +116,12 @@ export async function answerOffer(offer, { log = () => {}, onMessage = null } = 
     return { ok: false, error: 'BAD_OFFER' }
   }
 
-  const pc = new RTCPeerConnection({ iceServers: [] })
+  /* `iceServers: []` — только host-кандидаты: TURN в прототипе нет
+   * намеренно (см. шапку модуля). Диапазон портов — из env, чтобы порт
+   * был предсказуем для фаервола; незаданный env = прежнее поведение. */
+  const portRange = icePortRangeFromEnv()
+  const pc = new RTCPeerConnection(portRange ? { iceServers: [], icePortRange: portRange } : { iceServers: [] })
+  if (portRange) log(`[webrtc] ICE UDP-порты зафиксированы: ${portRange[0]}–${portRange[1]}`)
   const id = `pc-${++counter}`
   sessions.set(id, pc)
 
