@@ -12338,6 +12338,61 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
       /TarNetWebRTC/.test(btSrc) &&
       /FALLBACK_LOG|WebRTC failed, using WS relay/.test(btSrc),
       btSrc ? `${btSrc.length} байт` : 'файла нет');
+
+    /* 63.23–63.26 — живой браузерный прогон Этапа 10 (`2.30.2`).
+     *
+     * ПОЧЕМУ НЕ ПРОВЕРКА ТЕКСТА. Пункт 4 держался открытым не из-за
+     * отсутствия файла, а из-за отсутствия ПРОГОНА. Проверка «файл есть и
+     * в нём есть слово /inference» повторила бы ту же ошибку в новом месте:
+     * зеленело бы при любом суждении внутри. Поэтому `judge()` экспортирован
+     * и здесь вызывается на выдуманных входах — вердикт проверяется как
+     * поведение, а не как намерение.
+     *
+     * Четыре случая выбраны как ЧЕТЫРЕ РАЗНЫХ исхода, а не как четыре
+     * оттенка одного: ответа нет; ответ не от воркера; был HTTP; всё хорошо.
+     * Если бы `judge` схлопывал их в «ok», тест бы этого не заметил. */
+    let cwb = null;
+    try { cwb = require(path.join(__dirname, 'scripts', 'check-webrtc-browser.js')); } catch (e) { cwb = null; }
+    ok('63.23 scripts/check-webrtc-browser.js экспортирует judge (прогон проверяем, а не только описан)',
+      Boolean(cwb && typeof cwb.judge === 'function'),
+      cwb ? 'judge найден' : 'файла или экспорта нет');
+
+    if (cwb && typeof cwb.judge === 'function') {
+      const noAnswer = cwb.judge({ trace: null, chatCalls: [], precondFail: [], p2pPathFail: [] });
+      ok('63.24 без ответа вердикт красный (молчание не считается успехом)',
+        noAnswer.p2pProven === false && /не появился/.test(String(noAnswer.reason)),
+        noAnswer);
+
+      /* Ключевой случай: ответ ЕСТЬ и он от воркера, но пришёл по HTTP.
+       * Это ровно та подмена, которую проект ловит весь год, — «P2P», где
+       * сервер был в пути трафика. Вердикт обязан быть красным. */
+      const workerTrace = { head: '🖥 Локальный воркер · qwen2.5-coder:0.5b · 1843 мс', chain: '', lastBubble: 'Да.' };
+      const overHttp = cwb.judge({
+        trace: workerTrace,
+        chatCalls: ['POST /inference'],
+        precondFail: [], p2pPathFail: [],
+      });
+      ok('63.25 ответ по HTTP при «воркерной» трассе — красный вердикт',
+        overHttp.p2pProven === false && /HTTP/.test(String(overHttp.reason)),
+        overHttp);
+
+      const good = cwb.judge({
+        trace: workerTrace,
+        chatCalls: [],
+        precondFail: [], p2pPathFail: [],
+      });
+      ok('63.26 чистый прогон (воркер, без /inference, без отказов) — зелёный',
+        good.p2pProven === true && good.reason === null,
+        good);
+
+      /* Облачная трасса — не наш транспорт: ответ от внешнего API не
+       * доказывает DataChannel, даже если /inference не было. */
+      const cloudTrace = { head: '🔑 Внешний API (groq) · llama · 300 мс', chain: '', lastBubble: 'Да.' };
+      const cloud = cwb.judge({ trace: cloudTrace, chatCalls: [], precondFail: [], p2pPathFail: [] });
+      ok('63.27 облачная трасса не выдаётся за P2P',
+        cloud.p2pProven === false,
+        cloud);
+    }
   }
 
   /* ===== 64. TaskGrant: право на задачу до исполнения (2.29.20) =====

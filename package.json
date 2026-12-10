@@ -1,6 +1,6 @@
 {
   "name": "tarnet-mvp",
-  "version": "2.30.2",
+  "version": "2.30.3",
   "description": "TarNet MVP - Full-Stack Decentralized Compute Network",
   "main": "server.js",
   "scripts": {
