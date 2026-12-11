@@ -334,6 +334,49 @@ async function main() {
     console.log(`     за 6 задач: принято=${sybilAccepted}, сумма блочной эмиссии (по /summary)≈${blockDelta.toFixed(6)} TAR`);
     console.log(`     totalBlockRewardTar: ${sumBefore.totalBlockRewardTar} → ${sumAfter.totalBlockRewardTar}`);
 
+    /* ===== ВОПРОС 3б: закрывает ли это белый список пилота =====
+     *
+     * Вопрос 3 показывает, что 2-кошелёк Sybil ВЫКАЧИВАЕТ блочную эмиссию —
+     * но только если воркер в белом списке (получает bootstrap-вес). На
+     * закрытом пилоте (`TARNET_PILOT_WHITELIST` без адреса атакующего)
+     * новый узел получает `stake = 0`, значит `ω = √0 × rep = 0`, и блочная
+     * доля эмиссии ∝ `cwu × ω` равна нулю. То есть та же атака на проде
+     * даёт ровно комиссию — то есть ноль.
+     *
+     * Это НЕ свойство settle, а свойство экономики: тот же `recordWork`
+     * общий с `/work` и `/inference`. Поэтому здесь второй сервер с белым
+     * списком, в котором адреса атакующего НЕТ. */
+    section('3б. Тот же Sybil на сервере с белым списком БЕЗ адреса атакующего');
+    const srv2 = await spawnServer({ TARNET_PILOT_WHITELIST: '0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' });
+    try {
+      const base2 = srv2.base;
+      const w2 = mkKey();
+      const w2Addr = tg.addressFromPublicKey(w2.pub);
+      const ts2 = Date.now();
+      const sig2 = nodeCrypto.sign(null, Buffer.from(`TARNET_WORKER_POLL:${w2Addr}:${ts2}`, 'utf8'), w2.priv).toString('base64');
+      await apiAt(base2, '/worker/handshake', 'POST', { pubkey: w2.pub.toString('hex'), timestamp: ts2, signature: sig2, claimedAddress: w2Addr });
+      const node2 = await apiAt(base2, '/node', 'POST', { address: w2Addr });
+      const c2 = mkKey();
+      const c2Addr = (await apiAt(base2, '/wallet', 'POST', { publicKeyPem: pemOf(c2.pub) })).body.address;
+      await apiAt(base2, '/faucet/claim', 'POST', { address: c2Addr });
+
+      const handler2 = makeHandler(w2.seed, w2Addr);
+      const g4 = buildGrantFor(c2.priv, c2.pub.toString('hex'), w2Addr);
+      const frame4 = JSON.parse(await handler2(JSON.stringify({ type: 'task', grant: g4, prompt: 'sybil вне белого списка' })));
+      const r4 = await apiAt(base2, '/p2p/settle', 'POST', settleBody(g4, frame4.receipt, frame4.text));
+      const bd4 = r4.body.breakdown || {};
+      const block4 = Number(((bd4.rewardTar ?? 0) - (bd4.feeRewardTar ?? 0)).toFixed(6));
+      console.log(`     routingWeight=${node2.body.routingWeight} bootstrapGranted=${node2.body.bootstrapGranted} → blockReward≈${block4}`);
+      ok('3б.1 вне белого списка воркер получает ω=0 (bootstrap не выдан)',
+        Number(node2.body.routingWeight) === 0 && node2.body.bootstrapGranted === false,
+        { routingWeight: node2.body.routingWeight, bootstrapGranted: node2.body.bootstrapGranted });
+      ok('3б.2 Sybil вне белого списка → блочная эмиссия = 0 (накрутка не работает на закрытом пилоте)',
+        r4.status === 201 && block4 === 0,
+        { status: r4.status, blockReward: block4, rewardTar: bd4.rewardTar, feeRewardTar: bd4.feeRewardTar });
+    } finally {
+      srv2.stop();
+    }
+
     /* ================= ИТОГ ================= */
     section(`ИТОГ: ${pass} ✅  ${fail} ❌`);
     const verdict = {
@@ -341,6 +384,7 @@ async function main() {
         && results.find((r) => r.name.startsWith('1.2e'))?.pass === true,
       selfDealSameWalletClosed: results.find((r) => r.name.startsWith('2.1'))?.pass === true,
       twoWalletSybilOpen: accepted,
+      sybilBlockedByPilotWhitelist: results.find((r) => r.name.startsWith('3б.2'))?.pass === true,
       feeGrossTar: feeGross,
       blockRewardTar: blockReward,
       rewardTar,
