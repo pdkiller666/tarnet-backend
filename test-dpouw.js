@@ -14520,11 +14520,142 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
         && /set "OLLAMA_HOST=127\.0\.0\.1:11434"/.test(bat75),
       'петля не зафиксирована — модель могла оказаться видна в сети');
 
-    /* --- 75.8: кэш PWA поднят до v54, иначе подпись не доедет до телефона --- */
+    /* --- 75.8: кэш PWA не ниже v54, иначе подпись не доедет до телефона ---
+     * Жёсткое равенство «== v54» ломается на каждом следующем bump'е (v55 и
+     * дальше) и проверяет аккуратность правки теста, а не свежесть кэша.
+     * Настоящий инвариант один: имя кэша не откатилось ниже релиза, который
+     * ввёл подпись, — тогда оболочка точно перезапросит app.js. */
     const sw75 = fs.readFileSync(path.join(__dirname, 'app', 'sw.js'), 'utf8');
-    ok('75.8 кэш PWA поднят до v54 — подпись доедет до установленной оболочки',
-      /const CACHE = 'tarnet-app-v54'/.test(sw75),
-      'CACHE не v54');
+    const cacheNum75 = Number((sw75.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1]);
+    ok('75.8 кэш PWA не ниже v54 — подпись доедет до установленной оболочки',
+      cacheNum75 >= 54,
+      `CACHE не ниже v54 (сейчас v${cacheNum75})`);
+  }
+
+  /* ==========================================================================
+   * 76. Резервная копия ключа устройства (2.31.5)
+   *
+   * Цель релиза: дать пилотному тестировщику сохранить и восстановить кошелёк,
+   * иначе очистка кэша теряет его навсегда. Ключ неизвлекаемый, поэтому копия
+   * хранит SEED, из которого он выведен.
+   *
+   * Проверяется НАСТОЯЩИЙ код из app/app.js, а не копия: чистый крипто-блок
+   * вырезается из отдаваемого браузеру файла и исполняется в vm. Проверка на
+   * слово «seed» была бы бесполезной — оно есть в десятке других мест.
+   * ========================================================================== */
+  section('76. Резервная копия ключа: seed выводит тот же ключ, копия восстанавливается');
+  {
+    const vm = require('vm');
+    const app76 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    const html76 = fs.readFileSync(path.join(__dirname, 'app', 'index.html'), 'utf8');
+    const sw76 = fs.readFileSync(path.join(__dirname, 'app', 'sw.js'), 'utf8');
+
+    /* Вырезаем блок от DER-префиксов до signLink: там лежат idFromHex,
+     * deriveDeviceKeyFromSeed, BACKUP_* и parseKeyBackup/buildBackupPayload.
+     * Ничего из извлечённого не исполняется на уровне модуля, кроме
+     * const-инициализаторов, зависящих от hoisted-функций. */
+    const S76 = app76.indexOf('const PKCS8_ED25519_PREFIX');
+    const E76 = app76.indexOf('async function signLink(');
+    ok('76.1 блок крипто/бэкапа найден по маркерам', S76 > 0 && E76 > S76, { S76, E76 });
+    if (S76 > 0 && E76 > S76) {
+      const block76 = app76.slice(S76, E76);
+
+      /* vendor ed25519 — как classic-скрипт, ровно так же, как в браузере. */
+      const vctx = vm.createContext({ console, Uint8Array, ArrayBuffer, BigInt, TextEncoder, crypto: globalThis.crypto });
+      vm.runInContext(fs.readFileSync(path.join(__dirname, 'app', 'vendor', 'ed25519.js'), 'utf8'), vctx, { filename: 'ed25519.js' });
+      const V76 = vctx.TarnetEd25519;
+
+      const ctx76 = vm.createContext({
+        console, crypto: globalThis.crypto, TextEncoder, Uint8Array, ArrayBuffer, JSON, Date,
+        btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+        atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+        TarnetEd25519: V76,
+        /* concatU8 объявлен в app.js НИЖЕ вырезанного блока (в блоке чата).
+         * В браузере он виден через hoisting, а в вырезке — нет. Подставляем
+         * ту же реализацию, чтобы исполнялся настоящий код блока, а не копия. */
+        concatU8: (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; },
+      });
+      vm.runInContext(
+        `${block76}\n;globalThis.__bk = { deriveDeviceKeyFromSeed, parseKeyBackup, buildBackupPayload, downloadKeyBackup, applyKeyBackup, BACKUP_FORMAT, BACKUP_VERSION, idFromHex, randomSeedHex, addressFromSpki,
+          setIdentity: (o) => { IDENTITY = o; }, getIdentity: () => IDENTITY };`,
+        ctx76, { filename: 'app.js-backup-block' },
+      );
+      const BK = ctx76.__bk;
+      ok('76.2 блок исполнился в vm, функции доступны', Boolean(BK && BK.deriveDeviceKeyFromSeed));
+
+      /* --- 76.3 вывод из seed детерминирован; формула адреса — как на сервере ---
+      /* ВАЖНО про identity.js. deriveTarNetKeys() считает вход МАСТЕР-
+       * энтропией и сначала гонит HKDF(info='tarnet-wallet-v1') — это
+       * ДРУГОЙ контур (кошелёк владельца из agents.js), а не ключ устройства.
+       * Из этого же seed он даст иной адрес, и это НЕ разъезд: контуры
+       * разные. Общий договор здесь один — формула адреса
+       * sha256(SPKI-DER)[0..40], и именно её сверяем. */
+      const seedHex = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+      const d1 = await BK.deriveDeviceKeyFromSeed(seedHex);
+      const d2 = await BK.deriveDeviceKeyFromSeed(seedHex);
+      const idn76 = require('./identity');
+      const rawPub76 = d1.pubSpki.slice(-32);
+      const serverAddr76 = idn76.addressFromRawPubkey(Buffer.from(rawPub76));
+      ok('76.3a формула адреса в браузере = формула identity.js (аккаунт не расщепится)',
+        d1.address === serverAddr76, { browser: d1.address, server: serverAddr76 });
+      ok('76.3b вывод детерминирован: два вызова дают один адрес', d1.address === d2.address);
+
+      /* --- 76.4 публичный ключ выведенного ключа совпадает с подписью ключа --- */
+      /* Подпись неизвлекаемым ключом должна сходиться с публичным ключом из
+       * seed — иначе адрес считался бы от одного ключа, а подпись шла другим. */
+      const msg = new TextEncoder().encode('tarnet-backup-roundtrip');
+      const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, d1.privKey, msg));
+      ok('76.4 подпись выведенным ключом сходится с публичным ключом из seed',
+        await V76.verifyAsync(sig, msg, d1.pubSpki.slice(-32)), 'подпись не сходится');
+
+      /* --- 76.5 отрицательный контроль: ключ неизвлекаемый --- */
+      let exported = false;
+      try { await crypto.subtle.exportKey('pkcs8', d1.privKey); exported = true; } catch (_e) { exported = false; }
+      ok('76.5 выведенный ключ остался неизвлекаемым (exportKey отвечает отказом)', exported === false);
+
+      /* --- 76.6 копия строится и восстанавливается (round-trip) --- */
+      BK.setIdentity({ address: d1.address, privKey: d1.privKey, pubSpki: d1.pubSpki, seedHex });
+      const payload = BK.buildBackupPayload();
+      ok('76.6a копия строится, когда seed есть', Boolean(payload) && payload.format === BK.BACKUP_FORMAT && payload.seedHex === seedHex);
+      const parsed = await BK.parseKeyBackup(JSON.stringify(payload));
+      ok('76.6b копия разбирается и даёт ТОТ ЖЕ адрес', parsed.address === d1.address, parsed.address);
+
+      /* --- 76.7 повреждённые/чужие файлы отвергаются --- */
+      const bad = [
+        ['не JSON', () => BK.parseKeyBackup('не json')],
+        ['чужой формат', () => BK.parseKeyBackup(JSON.stringify({ format: 'other', version: 1, seedHex }))],
+        ['обрезанный seed', () => BK.parseKeyBackup(JSON.stringify({ ...payload, seedHex: seedHex.slice(0, 32) }))],
+        ['seed не совпал с адресом', () => BK.parseKeyBackup(JSON.stringify({ ...payload, seedHex: 'ff'.repeat(32) }))],
+      ];
+      for (const [label, fn] of bad) {
+        let threw = false;
+        try { await fn(); } catch (_e) { threw = true; }
+        ok(`76.7 повреждённый файл отвергнут: ${label}`, threw);
+      }
+
+      /* --- 76.8 ключ без seed честно не бэкапится (старые случайные) --- */
+      BK.setIdentity({ address: '0x' + 'a'.repeat(40), privKey: null, pubSpki: null, seedHex: null });
+      ok('76.8a без seed payload не строится', BK.buildBackupPayload() === null);
+      ok('76.8b скачивание без seed отвечает NO_SEED, а не падает',
+        BK.downloadKeyBackup().reason === 'NO_SEED');
+    }
+
+    /* --- 76.9 статический контур: кнопки, порядок шагов, кэш --- */
+    ok('76.9 карточка #backupCard есть в разметке', /id="backupCard"/.test(html76));
+    ok('76.9b обе кнопки и input файла на месте',
+      /id="backupDownload"/.test(html76) && /id="backupRestoreBtn"/.test(html76) && /id="backupFile"/.test(html76));
+    ok('76.9c кнопки привязаны к IDENTITY (обработчики в app.js)',
+      /\$\('backupDownload'\)\?\.addEventListener/.test(app76)
+        && /\$\('backupRestoreBtn'\)\?\.addEventListener/.test(app76)
+        && /\$\('backupFile'\)\?\.addEventListener\('change'/.test(app76));
+    ok('76.9d восстановление пишет в IndexedDB ТОЛЬКО после проверки (parse до applyKeyBackup)',
+      app76.indexOf('await parseKeyBackup(text)') < app76.indexOf('await applyKeyBackup(parsed)'),
+      'порядок неверен');
+    ok('76.9e новая личность создаётся из seed, а не случайным generateKey',
+      /const seedHex = randomSeedHex\(\)/.test(app76)
+        && /await deriveDeviceKeyFromSeed\(seedHex\)/.test(app76));
+    ok('76.9f кэш PWA поднят до v55 — кнопка доедет до установленной оболочки',
+      /const CACHE = 'tarnet-app-v55'/.test(sw76), 'CACHE не v55');
   }
 
   console.log('\n' + '─'.repeat(50));

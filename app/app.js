@@ -54,6 +54,12 @@ const API = ''; // тот же origin: PWA раздаётся тем же сер
 const LS_IDENTITY = 'tarnet.identity.v1';
 const LS_LEGACY_ADDR = 'tarnet.address';
 
+/* DER-префиксы Ed25519, RFC 8410 — те же, что в identity.js и agents.js.
+ * Нужны, чтобы импортировать seed стандартным PKCS8 и получить из него
+ * публичный ключ как SPKI. Ничего не вычисляется: префиксы фиксированы. */
+const PKCS8_ED25519_PREFIX = idFromHex('302e020100300506032b657004220420');
+const SPKI_ED25519_PREFIX = idFromHex('302a300506032b6570032100');
+
 function idToB64(buf) {
   let s = '';
   const b = new Uint8Array(buf);
@@ -72,12 +78,52 @@ function idHex(bytes) {
 function idB64Url(bytes) {
   return idToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
+function idFromHex(hex) {
+  const s = String(hex).trim().replace(/^0x/, '');
+  if (!/^[0-9a-fA-F]+$/.test(s) || s.length % 2) {
+    throw new Error('seed: ожидается hex-строка чётной длины');
+  }
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+function randomSeedHex() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return idHex(b);
+}
 
 /* Адрес из SPKI-DER — ровно как на сервере. Вынесено отдельно, чтобы
  * сходимость можно было проверить одной функцией. */
 async function addressFromSpki(spkiDer) {
   const digest = await crypto.subtle.digest('SHA-256', spkiDer);
   return '0x' + idHex(digest).slice(0, 40);
+}
+
+/* Вывод ключа устройства из 32-байтного seed (2.31.5).
+ *
+ * ЗАЧЕМ. До 2.31.5 ключ создавался случайным generateKey(): seed'а у него
+ * нет, и выгрузить его нельзя — значит, резервную копию сделать нечем, и
+ * очистка кэша теряет кошелёк безвозвратно. Теперь новая личность выводится
+ * из seed, а seed сохраняется рядом: его можно выгрузить в файл и восстановить.
+ *
+ * Ключ остаётся `extractable: false` (2.17.17 не отменён): подписывать им
+ * можно, `exportKey` на нём по-прежнему отвечает InvalidAccessError. Публичный
+ * ключ считается вендорным noble из seed, а не выпрашивается экспортом. */
+async function deriveDeviceKeyFromSeed(seedHex) {
+  const seed = idFromHex(seedHex);
+  if (seed.length !== 32) throw new Error('seed: нужно ровно 32 байта');
+  const ed = globalThis.TarnetEd25519;
+  if (!ed || typeof ed.getPublicKeyAsync !== 'function') {
+    throw new Error('нет /app/vendor/ed25519.js: публичный ключ не вычислить (ключ при этом не тронут)');
+  }
+  const privKey = await crypto.subtle.importKey(
+    'pkcs8', concatU8(PKCS8_ED25519_PREFIX, seed), { name: 'Ed25519' }, false, ['sign'],
+  );
+  const rawPub = new Uint8Array(await ed.getPublicKeyAsync(seed));
+  const pubSpki = concatU8(SPKI_ED25519_PREFIX, rawPub);
+  const address = await addressFromSpki(pubSpki);
+  return { privKey, pubSpki, address, seed };
 }
 
 let IDENTITY = null;      // { address, privKey, pubSpki } — privKey только в памяти
@@ -157,7 +203,10 @@ async function ensureIdentity() {
     if (rec?.privKey) {
       const pubSpki = rec.pubSpki;
       const address = await addressFromSpki(pubSpki);
-      IDENTITY = { address, privKey: rec.privKey, pubSpki };
+      /* `seedHex` есть только у личностей 2.31.5+. У старых случайных ключей
+       * его нет — и быть не может: seed не существовал. Это не ошибка: такой
+       * ключ просто не подлежит бэкапу, и UI честно об этом скажет. */
+      IDENTITY = { address, privKey: rec.privKey, pubSpki, seedHex: rec.seedHex || null };
       rememberAddress(address, pubSpki);
       return address;
     }
@@ -201,26 +250,34 @@ async function ensureIdentity() {
       return address;
     }
 
-    /* 3. Новая личность. `extractable=false` — принципиально: такой ключ нельзя
-     * выгрузить, и XSS не унесёт его с машины. Публичная часть экспортируется
-     * свободно (проверено: `exportKey('spki', publicKey)` работает и при
-     * неизвлекаемом приватном), поэтому адрес считается как раньше. */
-    const kp = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
-    const pubSpki = await crypto.subtle.exportKey('spki', kp.publicKey);
+    /* 3. Новая личность (с 2.31.5 — ВЫВОДИМАЯ из seed).
+     *
+     * Почему больше не `generateKey()`. Случайный ключ неизвлекаем и потому
+     * невосстановим: резервную копию сделать нечем, очистка кэша теряет
+     * кошелёк. Поэтому сначала берём 32 случайных байта (seed) и выводим ключ
+     * из них. Ключ всё так же `extractable: false` — подписывать можно,
+     * выгрузить нельзя; наружу (и в файл бэкапа) идёт seed, не ключ.
+     *
+     * Если vendor-скрипт ed25519 недоступен, ВЫВОД невозможен — тогда честно
+     * отказываемся создавать личность, а не подсовываем ключ без бэкапа:
+     * молча выдать невосстановимый ключ после этой правки значило бы сделать
+     * вид, что проблема решена. */
+    const seedHex = randomSeedHex();
+    const kp = await deriveDeviceKeyFromSeed(seedHex);
+    const { privKey, pubSpki, address } = kp;
     const rawPub = new Uint8Array(pubSpki).slice(new Uint8Array(pubSpki).length - 32);
-    const address = await addressFromSpki(pubSpki);
 
-    /* Ключ обязан попасть в хранилище ДО того, как им начали пользоваться:
-     * иначе после перезагрузки аккаунт оказался бы недоступен, а адрес на
-     * сервере — уже зарегистрирован. */
+    /* Ключ и seed обязаны попасть в хранилище ДО того, как ими начали
+     * пользоваться: иначе после перезагрузки аккаунт оказался бы недоступен,
+     * а адрес на сервере — уже зарегистрирован. */
     try {
-      await idbPut({ privKey: kp.privateKey, pubSpki, address });
+      await idbPut({ privKey, pubSpki, address, seedHex });
     } catch (e) {
       console.warn('IndexedDB не приняла ключ — работа только на чтение:', e.message);
       return null;
     }
     rememberAddress(address, pubSpki);
-    IDENTITY = { address, privKey: kp.privateKey, pubSpki };
+    IDENTITY = { address, privKey, pubSpki, seedHex };
 
     /* Регистрируем публичный ключ на сервере: без него сервер нечем проверять
      * подпись и отвечает 403. Приватный ключ не отправляется никогда. */
@@ -234,6 +291,83 @@ async function ensureIdentity() {
     console.warn('identity недоступна:', e.message);
     return null;
   }
+}
+
+/* ---------- Резервная копия ключа устройства (2.31.5) ----------
+ *
+ * ЧТО ИМЕННО КОПИРУЕТСЯ. Не приватный ключ (его нельзя выгрузить), а seed,
+ * из которого он выведен. Файл содержит seed открытым hex'ом — это по сути
+ * сам ключ, поэтому его надо держать в тайне, как пароль. В формате прямо
+ * написано, что это секрет, чтобы человек не хранил файл где попало.
+ *
+ * ПОЧЕМУ JSON, А НЕ ЧИСТЫЙ HEX. Чистый seed нельзя отличить от случайного
+ * текста: ни адрес, ни версия формата не проверяются, и восстановление из
+ * чужого или обрезанного файла прошло бы молча. С конвертом мы проверяем
+ * формат, версию и — главное — что выведенный адрес совпал с сохранённым. */
+const BACKUP_FORMAT = 'tarnet-device-key-backup';
+const BACKUP_VERSION = 1;
+
+function buildBackupPayload() {
+  if (!IDENTITY?.seedHex) return null;
+  return {
+    format: BACKUP_FORMAT,
+    version: BACKUP_VERSION,
+    createdAt: new Date().toISOString(),
+    address: IDENTITY.address,
+    seedHex: IDENTITY.seedHex,
+    note: 'СЕКРЕТ: этот файл восстанавливает доступ к кошельку. Храните как пароль, не пересылайте.',
+  };
+}
+
+/* Скачать резервную копию. Возвращает { ok, reason } и ничего не бросает:
+ * вызывающий — обработчик кнопки, а не библиотека. */
+function downloadKeyBackup() {
+  const payload = buildBackupPayload();
+  if (!payload) {
+    return { ok: false, reason: 'NO_SEED' };
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  /* Имя файла с адресом в хвосте: два бэкапа разных кошельков не должны
+   * перетереть друг друга в папке «Загрузки» и не должны выглядеть одинаково. */
+  a.href = url;
+  a.download = `tarnet-key-${payload.address.slice(2, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  /* Освобождаем URL чуть позже: Safari иногда отменяет уже начатую загрузку,
+   * если отозвать blob-URL синхронно в том же тике. */
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  return { ok: true, address: payload.address };
+}
+
+/* Разбор и проверка файла бэкапа. Отдельно от записи, чтобы это можно было
+ * прогнать в тесте без DOM: чистый разбор -> вывод ключа -> сверка адреса. */
+async function parseKeyBackup(text) {
+  let o;
+  try { o = JSON.parse(text); } catch (_e) { throw new Error('это не файл резервной копии (не JSON)'); }
+  if (!o || o.format !== BACKUP_FORMAT) throw new Error('не файл резервной копии TarNet');
+  if (Number(o.version) > BACKUP_VERSION) throw new Error('файл новее этой версии приложения');
+  const seedHex = String(o.seedHex || '').trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(seedHex)) throw new Error('в файле нет корректного seed (64 hex-символа)');
+  const derived = await deriveDeviceKeyFromSeed(seedHex);
+  /* Сверка адреса — не паранойя: так мы ловим и обрезанный файл, и ручную
+   * правку seed'а, и будущее изменение формулы адреса, которое иначе тихо
+   * уехало бы в другой кошелёк. */
+  if (o.address && String(o.address).toLowerCase() !== derived.address.toLowerCase()) {
+    throw new Error('seed не совпал с адресом в файле — файл повреждён');
+  }
+  return { seedHex, address: derived.address, privKey: derived.privKey, pubSpki: derived.pubSpki };
+}
+
+/* Записать разобранный бэкап в IndexedDB и применить в текущей сессии.
+ * Вынесено из обработчика файла, чтобы проверка шла ДО любой записи. */
+async function applyKeyBackup(parsed) {
+  await idbPut({ privKey: parsed.privKey, pubSpki: parsed.pubSpki, address: parsed.address, seedHex: parsed.seedHex });
+  IDENTITY = { address: parsed.address, privKey: parsed.privKey, pubSpki: parsed.pubSpki, seedHex: parsed.seedHex };
+  rememberAddress(parsed.address, parsed.pubSpki);
+  return parsed.address;
 }
 
 /** Подпись строки вида `scope:owner:device:nonce`. null — ключа нет. */
@@ -2447,6 +2581,65 @@ async function refreshBalance() {
 }
 
 $('refreshBal').addEventListener('click', refreshBalance);
+
+/* ---------- Резервная копия ключа (2.31.5) ---------- */
+function setBackupState(text, kind) {
+  const el = $('backupState');
+  if (!el) return;
+  el.className = 'mono dim tiny addr-line' + (kind ? ` text-${kind}` : '');
+  el.textContent = text;
+}
+
+$('backupDownload')?.addEventListener('click', () => {
+  if (!IDENTITY?.seedHex) {
+    /* Старые случайные ключи (до 2.31.5) seed'а не имеют. Честно говорим
+     * это, а не прячем кнопку: человек должен знать, что его кошелёк из
+     * этого браузера не бэкапится, а не думать, что копия уже есть. */
+    setBackupState('этот кошелёк создан до 2.31.5 и не подлежит бэкапу — seed отсутствует. Откройте новый кошелёк, чтобы получить копию.', 'warn');
+    return;
+  }
+  const r = downloadKeyBackup();
+  if (r.ok) setBackupState(`копия сохранена: tarnet-key-${r.address.slice(2, 10)}.json — храните файл как пароль`, 'ok');
+  else setBackupState('не удалось сохранить копию', 'danger');
+});
+
+$('backupRestoreBtn')?.addEventListener('click', () => $('backupFile')?.click());
+
+$('backupFile')?.addEventListener('change', async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  setBackupState('читаю файл…');
+  try {
+    const text = await file.text();
+    const parsed = await parseKeyBackup(text);
+    /* Пишем ПОСЛЕ полной проверки: разбор и сверка адреса идут выше, и
+     * неверный файл не затрёт рабочий кошелёк — иначе одна опечатка в
+     * выборе файла уничтожила бы аккаунт.
+     *
+     * ПРЕДУПРЕЖДЕНИЕ про существующий ключ. Восстановление заменяет текущий
+     * ключ устройства. Если человек не сделал копию текущего кошелька, его
+     * баланс останется висеть на прежнем адресе без ключа. Спрашиваем явно,
+     * и спрашиваем ПОСЛЕ проверки файла, чтобы не тратить согласие дважды. */
+    const current = IDENTITY?.address;
+    if (current && current.toLowerCase() !== parsed.address.toLowerCase()) {
+      const okGo = window.confirm(
+        `Восстановить ключ ${parsed.address.slice(0, 10)}…? Текущий кошелёк этого браузера (${current.slice(0, 10)}…) будет замещён; его баланс без своей копии останется недоступен.`,
+      );
+      if (!okGo) { setBackupState('восстановление отменено'); return; }
+    }
+    const addr = await applyKeyBackup(parsed);
+    ADDR = addr;
+    setBackupState(`ключ восстановлен: ${addr} — обновите страницу`, 'ok');
+    if ($('walletAddr')) $('walletAddr').textContent = `кошелёк: ${addr}`;
+    await refreshBalance();
+  } catch (e) {
+    setBackupState(`не удалось восстановить: ${e.message}`, 'danger');
+  } finally {
+    /* Сбрасываем input: иначе повторный выбор того же файла не вызовет
+     * событие change, и вторая попытка молча ничего не сделает. */
+    if (ev.target) ev.target.value = '';
+  }
+});
 
 /* ---------- Cross-Compute ----------
  * Замкнутый цикл $TAR по одному адресу: заработал на своём ПК — потратил на
