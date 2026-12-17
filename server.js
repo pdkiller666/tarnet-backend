@@ -2878,7 +2878,27 @@ function liveWorkerAddresses() {
  * нет, пул остаётся прежним: без признака жизни выбирать по-старому честнее,
  * чем не выбирать никого. */
 let routingCounter = 0;
-function pickWorker(tier, liveSet = null) {
+/* Подбор воркера под запрошенную модель.
+ *
+ * Клиент выбирает модель из списка установленных на узлах сети; если
+ * несколько узлов живы, задача обязана уйти тому, у кого эта модель есть.
+ * Иначе воркер молча подставляет свою OLLAMA_MODEL или отвечает ollama
+ * HTTP 404 — и выбор в интерфейсе ничего не значит. Мягко: если модель не
+ * объявил никто (старый воркер без installedModels), пул остаётся прежним,
+ * а причину назовёт сам воркер/llm-путь. */
+function workerHasModel(addr, model) {
+  if (!model) return null;
+  try {
+    const row = get('SELECT installed_models FROM worker_presence WHERE LOWER(workerAddress) = LOWER(?) LIMIT 1', [addr]);
+    const list = parseInstalledModels(row && row.installed_models);
+    if (!Array.isArray(list)) return null;
+    const norm = (s) => String(s || '').toLowerCase().replace(/[:\-_.]/g, '');
+    const want = norm(model);
+    return list.some((m) => norm(m) === want);
+  } catch (_e) { return null; }
+}
+
+function pickWorker(tier, liveSet = null, model = null) {
   const live = liveSet === null ? liveWorkerAddresses() : liveSet;
   const sql = tier === 'expert'
     ? 'SELECT address, routingWeight, isTeeAttested FROM nodes WHERE routingWeight > 0 AND isTeeAttested = 1'
@@ -2893,6 +2913,14 @@ function pickWorker(tier, liveSet = null) {
     fallback = true;
   }
   if (!pool.length) return null;
+  if (model) {
+    /* Только если кто-то модель объявил: у старого воркера списка нет, и
+     * считать это отказом значило бы отбросить единственный живой узел. */
+    const verdicts = pool.map((n) => workerHasModel(n.address, model));
+    if (verdicts.some((v) => v === true)) {
+      pool = pool.filter((n, i) => verdicts[i] === true);
+    }
+  }
   const total = pool.reduce((acc, n) => acc + n.routingWeight, 0);
   const offset = ((routingCounter++ * 0.6180339887498949) % 1) * total;
   let acc = 0;
@@ -9302,7 +9330,7 @@ function enqueueWorkerTask({ prompt, model, tier, workerAddress = null, maxToken
   const excludeSet = excludeWsAddr ? new Set([String(excludeWsAddr).toLowerCase()]) : null;
   const wsAddr = forceWsAddr
     ? String(forceWsAddr).toLowerCase()
-    : wsInbound.pickLeastBusy(tier, excludeSet);
+    : wsInbound.pickLeastBusy(tier, excludeSet, model || null);
 
   /* КЛЮЧ СЕССИИ В WS-КАДРЕ ЗАПЕЧАТАН, А НЕ ПЕРЕДАН ОТКРЫТЫМ.
    *
@@ -11021,7 +11049,7 @@ async function runInference(req, res) {
   let workerAddress = typeof body.workerAddress === 'string' && body.workerAddress.length ? body.workerAddress : null;
   let routing = { mode: 'explicit' };
   if (!workerAddress) {
-    const picked = pickWorker(tier);
+    const picked = pickWorker(tier, null, modelId);
     /* В реестре `nodes` узла может не быть, а канал задач — быть открытым.
      *
      * `pickWorker` читает `nodes` (`routingWeight > 0`), и строка там берётся

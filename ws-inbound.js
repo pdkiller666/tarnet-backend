@@ -343,16 +343,26 @@ class WsInbound {
    * Private Swarm (2.18.0): второй вызов должен вернуть ДРУГОГО воркера, иначе
    * «параллельно двум» окажется дважды одному. Без явного исключения второй
    * вызов отсортировал бы тех же кандидатов и вернул того же самого. */
-  pickLeastBusy(tier, exclude = null) {
+  pickLeastBusy(tier, exclude = null, model = null) {
     const skip = exclude instanceof Set ? exclude : null;
+    const wantModel = typeof model === 'string' && model.length
+      ? model.toLowerCase().replace(/[:\-_.]/g, '') : null;
     const candidates = [];
     for (const [addr, w] of this.workers) {
       if (w.ws.readyState !== WebSocket.OPEN) continue;
       if (skip && skip.has(addr)) continue;
-      candidates.push({ addr, inflight: w.inflight.size, meta: w.meta });
+      const installed = Array.isArray(w.meta.installedModels) ? w.meta.installedModels : null;
+      const hasModel = Boolean(wantModel && installed
+        && installed.some((m) => String(m).toLowerCase().replace(/[:\-_.]/g, '') === wantModel));
+      candidates.push({ addr, inflight: w.inflight.size, meta: w.meta, hasModel });
     }
     if (!candidates.length) return null;
-    candidates.sort((a, b) => (a.inflight - b.inflight) || a.addr.localeCompare(b.addr));
+    /* Модель — приоритет первого порядка, когда клиент её назвал: отдать
+     * задачу узлу, где её нет, значит получить подмену на OLLAMA_MODEL или
+     * ollama HTTP 404. Как и тир, это МЯГКО: если модели нет ни у кого,
+     * задача всё равно уходит живому воркеру, а не теряется. */
+    candidates.sort((a, b) => (Number(b.hasModel) - Number(a.hasModel))
+      || (a.inflight - b.inflight) || a.addr.localeCompare(b.addr));
     /* tier учитываем мягко: если воркер объявил тир и он совпал — берём его
      * первым. Жёсткий фильтр отбросил бы единственного подключённого. */
     if (tier) {
@@ -499,9 +509,20 @@ class WsInbound {
 
     /* Свежесть. Абсолютное значение timestamp не сравнивается с часами
      * сервера «в ту же секунду»: у домашнего ПК часы плывут. Окно ±60 с
-     * отсекает повтор, но не наказывает за неточные часы. */
-    if (Math.abs(Date.now() - timestamp) > AUTH_SKEW_MS) {
-      return this._fail(ws, 'TIMESTAMP_OUT_OF_WINDOW');
+     * отсекает повтор, но не наказывает за неточные часы.
+     *
+     * Отказ теперь называет расхождение часов: на живом ПК оно было ~50 с
+     * при окне 60 с, рукопожатие то проходило, то падало, и по голому коду
+     * TIMESTAMP_OUT_OF_WINDOW человек не мог отличить «часы врут» от
+     * «сервер меня не пускает». Воркер берёт часы сервера из challenge.ts
+     * и подписывает в его системе координат; это поле — доказательство,
+     * если расхождение всё же случилось. */
+    const nowMs = Date.now();
+    if (Math.abs(nowMs - timestamp) > AUTH_SKEW_MS) {
+      return this._fail(ws, 'TIMESTAMP_OUT_OF_WINDOW', {
+        got: timestamp, server: nowMs, skew_ms: timestamp - nowMs, window_ms: AUTH_SKEW_MS,
+        detail: 'проверьте часы ПК или обновите воркер: он подписывает рукопожатие в системе координат сервера',
+      });
     }
 
     const payload = `${AUTH_PREFIX}:${st.nonce}:${workerAddress}:${timestamp}`;
@@ -542,11 +563,15 @@ class WsInbound {
       try { prev.ws.terminate(); } catch (_e) { /* уже мёртв */ }
     }
 
+    const installedModels = Array.isArray(frame.installedModels)
+      ? frame.installedModels.filter((m) => typeof m === 'string' && m.length && m.length <= 200).slice(0, 64)
+      : null;
     this.workers.set(workerAddress, {
       ws,
       meta: {
         connectedAt: Date.now(),
         model: typeof frame.model === 'string' ? frame.model : null,
+        installedModels,
         tier: typeof frame.tier === 'string' ? frame.tier : null,
         pubkeyHex: pubkeyHex.toLowerCase(),
       },
@@ -584,6 +609,14 @@ class WsInbound {
     const list = Array.isArray(frame.installedModels)
       ? frame.installedModels.filter((m) => typeof m === 'string' && m.length && m.length <= 200).slice(0, 64)
       : null;
+    /* Зеркалим в памяти то же, что пишем в присутствие: иначе выбор воркера
+     * под запрошенную модель видел бы только момент рукопожатия и оставался
+     * бы слепым к `ollama pull`/удалению модели во время работы. */
+    const w = this.workers.get(workerAddress);
+    if (w && w.meta) {
+      if (model) w.meta.model = model;
+      if (list !== null) w.meta.installedModels = list;
+    }
     const online = typeof frame.ollamaOnline === 'boolean' ? (frame.ollamaOnline ? 1 : 0) : null;
     /* Облачный бэкенд кадром. Не прислали (старый воркер) — NULL, а не '';
      * пустая строка здесь значит «облака нет», и это проверенное знание,
@@ -631,10 +664,10 @@ class WsInbound {
     return undefined;
   }
 
-  _fail(ws, code) {
+  _fail(ws, code, detail = null) {
     this.stats.rejected++;
     try {
-      ws.send(JSON.stringify({ type: 'AUTH_FAIL', error: code }));
+      ws.send(JSON.stringify({ type: 'AUTH_FAIL', error: code, ...(detail || {}) }));
     } catch (_e) { /* сокет уже закрыт */ }
     this._safeTerminate(ws);
     return undefined;

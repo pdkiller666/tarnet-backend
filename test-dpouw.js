@@ -14654,8 +14654,244 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     ok('76.9e новая личность создаётся из seed, а не случайным generateKey',
       /const seedHex = randomSeedHex\(\)/.test(app76)
         && /await deriveDeviceKeyFromSeed\(seedHex\)/.test(app76));
-    ok('76.9f кэш PWA поднят до v55 — кнопка доедет до установленной оболочки',
-      /const CACHE = 'tarnet-app-v55'/.test(sw76), 'CACHE не v55');
+    /* Не равенство v55: без этой поправки каждый следующий релиз, поднявший
+     * кэш (2.31.6 → v56), красил бы зелёную проверку прошлого релиза.
+     * Смысл проверки — «не ниже v55». */
+    const cacheNum76 = Number((sw76.match(/const CACHE = 'tarnet-app-v(\d+)'/) || [])[1]);
+    ok('76.9f кэш PWA не ниже v55 — кнопка доедет до установленной оболочки',
+      cacheNum76 >= 55, `CACHE не ниже v55 (сейчас v${cacheNum76})`);
+  }
+
+  /* ==========================================================================
+   * 77. Модель доезжает до того, у кого она есть; часы рукопожатия — по
+   * серверу; отказ называет расхождение, а причина очереди — по-русски.
+   *
+   * Закрывает три дефекта пилота (2.31.6):
+   *   — воркер объявлял MODEL из окружения, даже если её нет в Ollama, и
+   *     llm-adapter получал model_missing при живом воркере;
+   *   — WS-рукопожатие подписывалось локальными часами при окне ±60 с;
+   *     расхождение ~50 с делало подключение лотереей;
+   *   — выбор воркера игнорировал выбранную модель, а «below_threshold»
+   *     показывался человеку английским кодом.
+   * ========================================================================== */
+  section('77. Модель — до воркера, часы — по серверу, причина — человеку');
+  {
+    const workerMod77 = require('./worker-demo');
+    const cs77 = require('./app/client-sign.js');
+
+    /* --- 77.1–77.4: какую модель воркер объявляет --- */
+    const servedInstalled = workerMod77.pickServedModel({
+      declared: 'qwen2.5-coder:1.5b',
+      installedModels: ['llama3.2:3b', 'qwen2.5-coder:1.5b'],
+      cloudBackend: null,
+    });
+    ok('77.1 заявленная модель установлена → объявляется она',
+      servedInstalled.model === 'qwen2.5-coder:1.5b' && servedInstalled.why === 'declared_installed',
+      servedInstalled);
+
+    const servedMiss = workerMod77.pickServedModel({
+      declared: 'qwen2.5-coder-7b',
+      installedModels: ['llama3.2:3b', 'qwen2.5-coder:1.5b'],
+      cloudBackend: null,
+    });
+    ok('77.2 заявленной модели нет → объявляется реально установленная',
+      servedMiss.model === 'llama3.2:3b' && servedMiss.why === 'fallback_installed',
+      servedMiss);
+    ok('77.3 объявленная модель не притворяется отсутствующей',
+      !/qwen2\.5-coder-7b/.test(String(servedMiss.model)), servedMiss.model);
+
+    const servedCloud = workerMod77.pickServedModel({
+      declared: 'qwen2.5-coder:1.5b',
+      installedModels: [],
+      cloudBackend: 'openrouter',
+      cloudDefault: workerMod77.cloudDefaultModel('openrouter'),
+    });
+    ok('77.4 облачный воркер без Ollama объявляет облачную модель',
+      servedCloud.why === 'cloud' && typeof servedCloud.model === 'string' && servedCloud.model.length > 0,
+      servedCloud);
+
+    /* --- 77.5–77.7: метка времени рукопожатия в системе координат сервера --- */
+    const tsShift = workerMod77.authTimestampFor(
+      { ts: 1000000 }, 940000, 950000,
+    );
+    ok('77.5 часы ПК отстают на 60 с → метка идёт по часам сервера',
+      tsShift.timestamp === 1010000 && tsShift.offsetMs === 60000 && tsShift.serverClock === true,
+      tsShift);
+    const tsNoSrv = workerMod77.authTimestampFor({}, 940000, 950000);
+    ok('77.6 старый сервер без ts → остаются локальные часы, смещение не выдумано',
+      tsNoSrv.timestamp === 950000 && tsNoSrv.offsetMs === 0 && tsNoSrv.serverClock === false,
+      tsNoSrv);
+    const tsNoRecv = workerMod77.authTimestampFor({ ts: 1000000 }, 0, 950000);
+    ok('77.7 нет момента приёма challenge → синхронизация не применяется',
+      tsNoRecv.timestamp === 950000 && tsNoRecv.offsetMs === 0, tsNoRecv);
+
+    /* --- 77.8–77.11: WS: отказ называет расхождение, присутствие зеркалится --- */
+    const wsIn77 = require('./ws-inbound');
+    const inbound77 = wsIn77.createWsInbound({ get: () => undefined, run: () => {}, all: () => [] });
+    const waitSock = () => ({
+      _wsAuth: { nonce: 'n77', authenticated: false, address: null, timer: null },
+      sent: [], terminated: false,
+      send(s) { this.sent.push(JSON.parse(s)); },
+      terminate() { this.terminated = true; },
+    });
+    const wAddr77 = '0x' + 'a7'.repeat(20);
+    const sockLate = waitSock();
+    inbound77._onAuth(sockLate, {
+      workerAddress: wAddr77,
+      pubkey: 'ab'.repeat(32),
+      signature: 'AAAA',
+      timestamp: Date.now() - 120000,
+    });
+    const failLate = sockLate.sent.find((f) => f.type === 'AUTH_FAIL');
+    ok('77.8 просроченный timestamp → TIMESTAMP_OUT_OF_WINDOW с полями расхождения',
+      Boolean(failLate) && failLate.error === 'TIMESTAMP_OUT_OF_WINDOW'
+        && Number.isFinite(failLate.skew_ms) && failLate.window_ms === wsIn77.AUTH_SKEW_MS
+        && typeof failLate.detail === 'string' && failLate.detail.length > 0,
+      failLate);
+    ok('77.9 сокет после отказа закрыт, а не оставлен висеть',
+      sockLate.terminated === true);
+
+    const sockFresh = waitSock();
+    inbound77._onAuth(sockFresh, {
+      workerAddress: wAddr77,
+      pubkey: 'ab'.repeat(32),
+      signature: 'AAAA',
+      timestamp: Date.now(),
+    });
+    const failFresh = sockFresh.sent.find((f) => f.type === 'AUTH_FAIL');
+    ok('77.10 свежий timestamp не отвергается по часам (падает на подписи)',
+      Boolean(failFresh) && failFresh.error === 'BAD_SIGNATURE',
+      failFresh && failFresh.error);
+
+    const inbound77b = wsIn77.createWsInbound({ get: () => undefined, run: () => {}, all: () => [] });
+    const mirrorAddr = '0x' + 'b7'.repeat(20);
+    inbound77b.workers.set(mirrorAddr, {
+      ws: { readyState: 1 },
+      meta: { connectedAt: Date.now(), model: 'old-model', installedModels: ['old-model'], tier: 'base' },
+      inflight: new Set(), lastPong: Date.now(),
+    });
+    inbound77b._markPresence(mirrorAddr, {
+      model: 'new-model',
+      installedModels: ['new-model', 'second-model'],
+      ollamaOnline: true,
+    });
+    const meta77 = inbound77b.workers.get(mirrorAddr).meta;
+    ok('77.11 PRESENCE обновляет и зеркало в памяти, а не только БД',
+      meta77.model === 'new-model'
+        && Array.isArray(meta77.installedModels) && meta77.installedModels.length === 2,
+      meta77);
+
+    /* --- 77.12–77.14: выбор WS-воркера под модель --- */
+    const inbound77c = wsIn77.createWsInbound({});
+    const addrBusyWith = '0x' + 'c7'.repeat(20);
+    const addrFreeNo = '0x' + 'd7'.repeat(20);
+    const mkWorker77 = (model, installed, busy) => ({
+      ws: { readyState: 1 },
+      meta: { connectedAt: Date.now(), model, installedModels: installed, tier: 'base' },
+      inflight: new Set(Array.from({ length: busy }, (_v, i) => `t${i}`)),
+      lastPong: Date.now(),
+    });
+    inbound77c.workers.set(addrFreeNo, mkWorker77('qwen3.5:4b', ['qwen3.5:4b'], 0));
+    inbound77c.workers.set(addrBusyWith, mkWorker77('qwen2.5-coder:1.5b', ['qwen2.5-coder:1.5b'], 2));
+    ok('77.12 выбирается воркер с нужной моделью, даже если он занят',
+      inbound77c.pickLeastBusy('base', null, 'qwen2.5-coder-1.5b') === addrBusyWith,
+      inbound77c.pickLeastBusy('base', null, 'qwen2.5-coder-1.5b'));
+    ok('77.13 модель не названа → решает загрузка (наименее занятый)',
+      inbound77c.pickLeastBusy('base') === addrFreeNo,
+      inbound77c.pickLeastBusy('base'));
+    ok('77.14 модели нет ни у кого → выбор не теряется, берётся наименее занятый',
+      inbound77c.pickLeastBusy('base', null, 'no-such-model') === addrFreeNo,
+      inbound77c.pickLeastBusy('base', null, 'no-such-model'));
+
+    /* --- 77.15–77.16: клиент подписывает под воркера с нужной моделью --- */
+    const wl77 = [
+      { workerAddress: '0x' + '11'.repeat(20), model: 'qwen3.5:4b' },
+      { workerAddress: '0x' + '22'.repeat(20), model: 'other', installedModels: ['qwen2.5-coder:7b'] },
+    ];
+    ok('77.15 подпись идёт под воркера по installedModels при разном написании имени',
+      cs77.pickWorker(wl77, 'qwen2.5-coder-7b') === '0x' + '22'.repeat(20),
+      cs77.pickWorker(wl77, 'qwen2.5-coder-7b'));
+    ok('77.16 модель есть только в поле model → совпадение тоже находится',
+      cs77.pickWorker([
+        { workerAddress: '0x' + '33'.repeat(20), model: 'qwen3.5:4b' },
+        { workerAddress: '0x' + '44'.repeat(20), model: 'qwen2.5-coder:1.5b' },
+      ], 'qwen2.5-coder-1.5b') === '0x' + '44'.repeat(20),
+      'не найден');
+
+    /* --- 77.17: причина очереди показывается человеку, а не кодом --- */
+    const app77 = fs.readFileSync(path.join(__dirname, 'app', 'app.js'), 'utf8');
+    ok('77.17 причина очереди переведена на русский и используется в карточке',
+      /QUEUE_REASON_TEXT\s*=\s*\{/.test(app77)
+        && /below_threshold:\s*'[^']*накоплен/.test(app77)
+        && /QUEUE_REASON_TEXT\[rawReason\]/.test(app77),
+      'нет карты причин или карточка её не использует');
+
+    /* --- 77.18–77.21: сервер выбирает воркера по модели, а не по весу --- */
+    const s77 = await spawnServer({});
+    try {
+      const wHeavy77 = runAddress('r77a');
+      const wLight77 = runAddress('r77b');
+      await apiAt(s77.base, '/node', 'POST', { address: wHeavy77, stake: 900000, reputation: 1 });
+      await apiAt(s77.base, '/node', 'POST', { address: wLight77, stake: 100, reputation: 0.9 });
+      const q77 = (models) => encodeURIComponent(JSON.stringify(models));
+      await apiAt(s77.base, `/worker/poll?workerAddress=${wHeavy77}&model=qwen2.5-coder-7b`
+        + `&installedModels=${q77(['qwen2.5-coder-7b'])}&ollamaOnline=1`);
+      await apiAt(s77.base, `/worker/poll?workerAddress=${wLight77}&model=qwen2.5-coder:1.5b`
+        + `&installedModels=${q77(['qwen2.5-coder:1.5b'])}&ollamaOnline=1`);
+
+      const infl77 = apiAt(s77.base, '/inference', 'POST', {
+        prompt: '77: задача должна уйти тому, у кого модель есть',
+        modelId: 'qwen2.5-coder:1.5b',
+      });
+      let task77 = null;
+      for (let i = 0; i < 60 && !task77; i++) {
+        const p = await apiAt(s77.base, `/worker/poll?workerAddress=${wLight77}`);
+        if (p.body?.task) task77 = p.body.task;
+        else await new Promise((r) => setTimeout(r, 100));
+      }
+      ok('77.18 при выборе без адреса задача ушла воркеру с запрошенной моделью, а не тяжёлому по весу',
+        Boolean(task77), 'лёгкий воркер задачу не получил');
+      if (task77) {
+        await apiAt(s77.base, '/worker/submit', 'POST', {
+          taskId: task77.taskId, workerAddress: wLight77, response: '77 ok',
+          source: 'live_llm', model: 'qwen2.5-coder:1.5b', usage: { completion_tokens: 2 },
+        });
+      }
+      const ans77 = await infl77;
+      ok('77.19 ответ пришёл и записан на воркера с моделью',
+        ans77.status === 200
+          && String(ans77.body?.workerAddress || '').toLowerCase() === wLight77.toLowerCase(),
+        { status: ans77.status, worker: ans77.body?.workerAddress, model: ans77.body?.model_id });
+      ok('77.20 ответ несёт выбранную модель',
+        ans77.body?.model_id === 'qwen2.5-coder:1.5b', ans77.body?.model_id);
+
+      /* Обратная сторона: у второго воркера своя модель — задача уходит ему. */
+      const infl77b = apiAt(s77.base, '/inference', 'POST', {
+        prompt: '77: и обратная сторона выбора',
+        modelId: 'qwen2.5-coder-7b',
+      });
+      let task77b = null;
+      for (let i = 0; i < 60 && !task77b; i++) {
+        const p = await apiAt(s77.base, `/worker/poll?workerAddress=${wHeavy77}`);
+        if (p.body?.task) task77b = p.body.task;
+        else await new Promise((r) => setTimeout(r, 100));
+      }
+      ok('77.21 модель есть у второго воркера → задача ушла ему',
+        Boolean(task77b), 'тяжёлый воркер задачу не получил');
+      if (task77b) {
+        await apiAt(s77.base, '/worker/submit', 'POST', {
+          taskId: task77b.taskId, workerAddress: wHeavy77, response: '77 ok 2',
+          source: 'live_llm', model: 'qwen2.5-coder-7b', usage: { completion_tokens: 2 },
+        });
+      }
+      const ans77b = await infl77b;
+      ok('77.22 второй запрос записан на воркера с его моделью',
+        ans77b.status === 200
+          && String(ans77b.body?.workerAddress || '').toLowerCase() === wHeavy77.toLowerCase(),
+        { status: ans77b.status, worker: ans77b.body?.workerAddress });
+    } finally {
+      s77.stop();
+    }
   }
 
   console.log('\n' + '─'.repeat(50));

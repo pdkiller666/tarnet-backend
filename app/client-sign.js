@@ -160,9 +160,21 @@
   function pickWorker(list, modelId) {
     const arr = Array.isArray(list) ? list : [];
     if (!arr.length) return null;
-    const want = String(modelId || '').toLowerCase();
+    /* Нормализация та же, что на воркере и сервере: `qwen2.5-coder-7b` из
+     * каталога и `qwen2.5-coder:7b` от Ollama — одна модель. Сравнение по
+     * сырой строке не находило совпадения, и подпись уходила под первого
+     * живого — то есть под узел, где выбранной модели нет. */
+    const norm = (s) => String(s || '').toLowerCase().replace(/[:\-_.]/g, '');
+    const want = norm(modelId);
     const match = want
-      ? arr.find((w) => String(w && (w.model || w.currentModel) || '').toLowerCase() === want)
+      ? arr.find((w) => {
+        if (!w) return false;
+        if (norm(w.model || w.currentModel) === want) return true;
+        /* Список установленных — более точный факт, чем одно поле model:
+         * воркер с несколькими моделями называет в `model` ту, которой
+         * отвечает по умолчанию, а выбранная клиентом может быть второй. */
+        return Array.isArray(w.installedModels) && w.installedModels.some((m) => norm(m) === want);
+      })
       : null;
     const chosen = match || arr[0];
     const addr = chosen && (chosen.workerAddress || chosen.address);

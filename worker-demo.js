@@ -160,12 +160,50 @@ function cloudBackendName() {
   return null;
 }
 
+/* Какую модель воркер объявляет серверу и клиенту.
+ *
+ * Раньше здесь всегда стоял MODEL из окружения: если на ПК стояла другая
+ * модель (или не стояла вовсе), /worker/status показывал модель, которой
+ * нет, а llm-adapter объявлял режим fallback/model_missing при живом
+ * воркере. Порядок тот же, что у resolveOllamaModel: заявленная (если
+ * установлена) → первая из установленных → дефолт облачного бэкенда →
+ * заявленная как есть.
+ *
+ * Чистая функция — чтобы её можно было проверить без живого Ollama. */
+function pickServedModel({ declared, installedModels, cloudBackend, cloudDefault }) {
+  const want = normalizeModelName(declared);
+  const list = Array.isArray(installedModels) ? installedModels : [];
+  if (list.length) {
+    const hit = list.find((t) => normalizeModelName(t) === want)
+      || list.find((t) => normalizeModelName(t).replace(/latest$/, '') === want.replace(/latest$/, ''));
+    if (hit) return { model: hit, why: 'declared_installed' };
+    return { model: list[0], why: 'fallback_installed' };
+  }
+  if (cloudBackend && cloudDefault) return { model: cloudDefault, why: 'cloud' };
+  return { model: declared, why: 'declared' };
+}
+
+function cloudDefaultModel(cloudBackend) {
+  if (cloudBackend === 'groq') return process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  if (cloudBackend === 'openrouter') return process.env.OPENROUTER_MODEL || 'nvidia/nemotron-3.5-lightning:free';
+  return null;
+}
+
 async function workerModelReport() {
   const installedModels = await ollamaTags();
+  const cloudBackend = cloudBackendName();
+  const served = pickServedModel({
+    declared: MODEL,
+    installedModels,
+    cloudBackend,
+    cloudDefault: cloudDefaultModel(cloudBackend),
+  });
   return {
     installedModels,
     ollamaOnline: ollamaTagsCache.online,
-    cloudBackend: cloudBackendName(),
+    cloudBackend,
+    model: served.model,
+    modelWhy: served.why,
   };
 }
 
@@ -924,6 +962,27 @@ function signAuth(nonce, timestamp, keys) {
   return nodeCrypto.sign(null, Buffer.from(payload, 'utf8'), keys.priv).toString('base64');
 }
 
+/* Метка времени AUTH_RESPONSE в системе координат СЕРВЕРА.
+ *
+ * Сервер проверяет |Date.now() - timestamp| > AUTH_SKEW_MS (60 с) по своим
+ * часам. Домашний ПК может отставать/спешить на минуту — подпись верна, а
+ * рукопожатие отвергается как повтор (TIMESTAMP_OUT_OF_WINDOW), и воркер
+ * уходит на опрос. Часы сервера приходят в `ts` кадра HELLO_CHALLENGE;
+ * разница «сервер − этот ПК» добавляется к локальному времени.
+ *
+ * Если `ts` нет (старый сервер) или момент приёма кадра неизвестен, смещение
+ * не вычисляется и возвращаются локальные часы: выдумывать синхронизацию
+ * нельзя. */
+function authTimestampFor(challenge, localAtChallenge, localNow) {
+  const srvTs = Number(challenge && challenge.ts);
+  const recvAt = Number(localAtChallenge);
+  const now = Number(localNow);
+  const haveSrv = Number.isFinite(srvTs) && srvTs > 0;
+  const haveRecv = Number.isFinite(recvAt) && recvAt > 0;
+  const offsetMs = haveSrv && haveRecv ? (srvTs - recvAt) : 0;
+  return { timestamp: (Number.isFinite(now) ? now : Date.now()) + offsetMs, offsetMs, serverClock: haveSrv };
+}
+
 /* Очередь задач. Модель на CPU считает минуты, а кадры могут прийти один за
  * другим: без очереди второй TASK запустил бы вторую генерацию параллельно и
  * на 1 CPU они бы мешали друг другу, растягивая обе. */
@@ -970,6 +1029,13 @@ const wsState = {
   everConnected: false,
   closedByUs: false,
   keys: null,
+  /* Смещение часов этого ПК относительно сервера (мс). Считается из
+   * HELLO_CHALLENGE.ts: сервер туда кладёт свои часы, а подпись
+   * AUTH_RESPONSE он проверяет СВОИМИ часами. На живом ПК расхождение
+   * было ~50 с при окне ±60 с — рукопожатие то проходило, то падало в
+   * TIMESTAMP_OUT_OF_WINDOW, и воркер уходил на опрос. */
+  serverOffsetMs: 0,
+  challengeAt: 0,
 };
 
 /* Обработка одной задачи — ОДНА функция на оба транспорта.
@@ -1282,7 +1348,11 @@ function onWsTask(task) {
 
 async function wsAuthResponse(challenge) {
   const keys = wsState.keys || (wsState.keys = ed25519FromSeed(loadOrCreateSeed()));
-  const timestamp = Date.now();
+  /* Метка времени — в системе координат СЕРВЕРА, а не этого ПК (см.
+   * authTimestampFor). Смещение считается один раз на кадр challenge. */
+  const tsInfo = authTimestampFor(challenge, wsState.challengeAt, Date.now());
+  wsState.serverOffsetMs = tsInfo.offsetMs;
+  const timestamp = tsInfo.timestamp;
   /* Список моделей нужен в САМОМ рукопожатии, а не только в HTTP-пульсе.
    *
    * Пока сокет жив, главный цикл не опрашивает сервер вовсе (`if
@@ -1299,7 +1369,7 @@ async function wsAuthResponse(challenge) {
     pubkey: keys.pubHex,
     signature: signAuth(challenge.nonce, timestamp, keys),
     timestamp,
-    model: MODEL,
+    model: rep.model,
     installedModels: rep.installedModels,
     ollamaOnline: rep.ollamaOnline,
     /* Без этого поля сервер считал воркер с облачным ключом «без модели»:
@@ -1353,7 +1423,13 @@ function connectWs(budgetMs = WS_CONNECT_BUDGET_MS) {
       } catch (_e) {
         return;
       }
-      if (frame.type === 'HELLO_CHALLENGE') return wsAuthResponse(frame);
+      if (frame.type === 'HELLO_CHALLENGE') {
+        /* Момент получения challenge — точка отсчёта для смещения часов:
+         * сервер поставил `ts` практически в ту же миллисекунду, что и мы
+         * приняли кадр. */
+        wsState.challengeAt = Date.now();
+        return wsAuthResponse(frame);
+      }
       if (frame.type === 'AUTH_OK') {
         wsState.connected = true;
         wsState.everConnected = true;
@@ -1450,7 +1526,7 @@ async function presenceQuery({ heartbeatFlag = false } = {}) {
   const rep = await workerModelReport();
   const parts = [
     `workerAddress=${encodeURIComponent(WORKER)}`,
-    `model=${encodeURIComponent(MODEL)}`,
+    `model=${encodeURIComponent(rep.model)}`,
     `installedModels=${encodeURIComponent(JSON.stringify(rep.installedModels))}`,
     `ollamaOnline=${rep.ollamaOnline ? '1' : '0'}`,
   ];
@@ -1647,7 +1723,7 @@ async function main() {
           wsSend({
             type: 'PRESENCE',
             workerAddress: WORKER,
-            model: MODEL,
+            model: rep.model,
             installedModels: rep.installedModels,
             ollamaOnline: rep.ollamaOnline,
             cloudBackend: rep.cloudBackend,
@@ -2232,7 +2308,8 @@ function stopP2pChild() {
 }
 
 module.exports = {
-  normalizeModelName, resolveOllamaModel, ollamaTags, workerModelReport, generate, main,
+  normalizeModelName, resolveOllamaModel, ollamaTags, workerModelReport, pickServedModel,
+  cloudDefaultModel, generate, main,
   startP2pExecutor, P2P_EXEC_FILE,
   /* Запуск libp2p отдельным процессом по флагу `--p2p` (2.22.6). */
   startP2pChild, stopP2pChild, findP2pWorker, P2P_WANTED,
@@ -2240,7 +2317,7 @@ module.exports = {
    * иначе проверить «называет причину, а не стектрейс» нечем. */
   TEST_P2P, p2pDepsMissing, flagName, discoveryCapabilitiesReport,
   /* Экспорт транспорта — для тестов handshake без запуска цикла опроса. */
-  connectWs, signAuth, ed25519FromSeed, loadOrCreateSeed, wsState, wsUrl, wsSupported,
+  connectWs, signAuth, authTimestampFor, ed25519FromSeed, loadOrCreateSeed, wsState, wsUrl, wsSupported,
   runTask, AUTH_PREFIX, claimLinkCode, linkFromCli,
   /* Интерактив привязки — наружу для тестов: подсказка, разбор ввода и
    * состояние слушателя проверяются без запуска цикла опроса. */

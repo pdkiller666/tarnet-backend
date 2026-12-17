@@ -1821,10 +1821,12 @@ function receiptBlock(res) {
       : pend !== null
         ? `Накоплено: ${esc(pend)} токенов до чека`
         : null;
+    const rawReason = res.reason || 'below_threshold';
+    const reasonText = QUEUE_REASON_TEXT[rawReason] || rawReason;
     el.innerHTML =
       `<div class="row"><span>чек</span><b class="queued">не выпущен</b></div>` +
       (progress ? `<div class="row pending-line"><b>${progress}</b></div>` : '') +
-      `<div class="row"><span>причина</span><b>${esc(res.reason || 'below_threshold')}</b></div>` +
+      `<div class="row"><span>причина</span><b>${esc(reasonText)}</b></div>` +
       (pend !== null ? `<div class="row"><span>накоплено токенов</span><b>${esc(pend)}</b></div>` : '') +
       (thr ? `<div class="row"><span>порог чека</span><b>${esc(thr)}</b></div>` : '') +
       `<div class="row"><span>оплата</span><b>0 TAR (пока)</b></div>`;
@@ -1944,6 +1946,17 @@ const SIGNATURE_ERROR_CODES = new Set([
   'client_signature rejected',
   'CLIENT_SIGNATURE_REQUIRED',
 ]);
+
+/* Почему чек не выпущен — по-человечески.
+ *
+ * Английские коды `below_threshold` и `below_min_payout` человек на экране
+ * читает как ошибку, хотя всё в порядке: работа накопилась и будет оплачена
+ * следующим чеком. `below_min_payout` — отдельный случай: порог набран, но
+ * эмиссия эпохи дала ноль, и копить дальше нельзя обещать быстрее. */
+const QUEUE_REASON_TEXT = {
+  below_threshold: 'работа накоплена, чек выпустится при достижении порога',
+  below_min_payout: 'порог набран, но начисление этой эпохи нулевое — работа тоже накоплена',
+};
 
 const FALLBACK_REASONS = {
   no_workers: 'воркеров нет в сети — подключите свой ПК',
