@@ -9,6 +9,12 @@ set -u
 ADDR="__TARNET_ADDR__"
 API="__TARNET_API__"
 MODEL="__TARNET_MODEL__"
+# До 2.31.7 эта переменная не задавалась вовсе, а блок 4c читает её под
+# `set -u` — установка падала на `SKIP_MODEL: unbound variable` уже после
+# того, как всё было скачано. Скачивания не произошло — значит не скачалось.
+SKIP_MODEL=0
+MODEL_STEP_OK=0
+P2P_MODEL_FAMILIES_SEL=""
 NODEV="v22.11.0"
 
 TARNET_DIR="$HOME/.tarnet"
@@ -171,9 +177,30 @@ else
     say "[2/4] сервер Ollama отвечает (только 127.0.0.1:11434)"
 
     # ---------- 3/4 модель ----------
-    say "[3/4] Модель $MODEL (около 1 ГБ, это самая долгая часть)..."
-    if ! "$OLLAMA_BIN" pull "$MODEL"; then
-      say "      ! модель не скачалась — воркер пойдёт в режиме без модели"
+    # Выбор модели (2.31.7): те же правила и тот же скрипт, что в Windows.
+    # Правила «какое железо — какие модели» лежат в одном модуле
+    # (install-catalog.js), шаг выбора — в models-step.js. Без них — старый
+    # путь с одной моделью: установка не должна вставать из-за каталога.
+    HELPER_DIR="$TARNET_DIR/install"
+    mkdir -p "$HELPER_DIR" 2>/dev/null || true
+    say "[3/4] Определяю железо и загружаю каталог моделей..."
+    for _f in install-catalog.js worker-config.js models-step.js; do
+      curl -fsS --max-time 15 -o "$HELPER_DIR/$_f" "$API/download/install-helper/$_f" 2>/dev/null || true
+    done
+    if [ -f "$HELPER_DIR/models-step.js" ] && [ -f "$HELPER_DIR/worker-config.js" ] && [ -f "$HELPER_DIR/install-catalog.js" ]; then
+      if "$NODE_BIN" "$HELPER_DIR/models-step.js" --api "$API" --ollama "$OLLAMA_BIN" --default "$MODEL" --emit-dir "$TARNET_DIR"; then
+        MODEL_STEP_OK=1
+        [ -f "$TARNET_DIR/selected-model.txt" ] && MODEL="$(head -n 1 "$TARNET_DIR/selected-model.txt" | tr -d '\r\n')"
+        [ -f "$TARNET_DIR/selected-families.txt" ] && P2P_MODEL_FAMILIES_SEL="$(head -n 1 "$TARNET_DIR/selected-families.txt" | tr -d '\r\n')"
+        say "      выбрана модель: $MODEL"
+      fi
+    fi
+    if [ "$MODEL_STEP_OK" != "1" ]; then
+      say "[3/4] Шаг выбора недоступен — ставлю модель по умолчанию: $MODEL"
+      if ! "$OLLAMA_BIN" pull "$MODEL"; then
+        say "      ! модель не скачалась — воркер пойдёт в режиме без модели"
+        SKIP_MODEL=1
+      fi
     fi
   else
     say "[3/4] сервер Ollama не поднялся — модель пропущена"
@@ -290,6 +317,11 @@ fi
 # «кто умеет qwen2.5-coder», и воркер с :7b обязан найтись по этому запросу.
 P2P_MODEL_FAMILY="${MODEL%%:*}"
 P2P_MODEL_FAMILY="$(printf '%s' "$P2P_MODEL_FAMILY" | tr -d '[:space:]')"
+# Несколько выбранных моделей — объявляем все семейства (2.31.7): узел,
+# который умеет и gpt-oss, и qwen, должен находиться по запросу любого.
+if [ -n "${P2P_MODEL_FAMILIES_SEL:-}" ]; then
+  P2P_MODEL_FAMILY="$P2P_MODEL_FAMILIES_SEL"
+fi
 
 # Если модель так и не встала (Ollama недоступна), объявлять её нельзя:
 # воркер заявил бы в DHT возможность, которой нет, и клиент пришёл бы с

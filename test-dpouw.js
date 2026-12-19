@@ -14894,6 +14894,170 @@ async function signedPollPath(addr, extraQs = '', base = BASE) {  await bindWork
     }
   }
 
+  /* ==========================================================================
+   * 78. Автодетект железа и выбор модели при установке (2.31.7)
+   *
+   * Цель релиза (задача 4 директивы пилота): установщик определяет
+   * RAM/GPU/VRAM/CPU, показывает рекомендованные модели, даёт выбрать одну
+   * или несколько (в т.ч. поиском по каталогу), сохраняет выбор в
+   * `worker.json` как `models: [{id, enabled, priority}]`, а воркер
+   * объявляет именно выбранное.
+   * ========================================================================== */
+  section('78. Железо → модели: каталог, выбор, worker.json, установщики');
+  {
+    const ic78 = require('./install-catalog');
+    const ms78 = require('./install/models-step');
+    const wc78 = require('./install/worker-config');
+    const workerMod78 = require('./worker-demo');
+
+    /* --- 78.1–78.5: лестница «железо → модель» --- */
+    const recNoGpu16 = ic78.recommendModels({ ramGb: 16, gpu: 'none', vramGb: 0 });
+    ok('78.1 нет GPU, RAM 16+ → gpt-oss:20b первым',
+      recNoGpu16[0] === 'gpt-oss:20b' && recNoGpu16.includes('qwen2.5-coder:1.5b'), recNoGpu16);
+    const recNoGpu8 = ic78.recommendModels({ ramGb: 8, gpu: 'none', vramGb: 0 });
+    ok('78.2 нет GPU, RAM 8–16 → qwen2.5-coder:1.5b',
+      recNoGpu8.length === 1 && recNoGpu8[0] === 'qwen2.5-coder:1.5b', recNoGpu8);
+    const recLow = ic78.recommendModels({ ramGb: 4, gpu: 'none', vramGb: 0 });
+    ok('78.3 RAM < 8 → qwen2.5-coder:0.5b',
+      recLow.length === 1 && recLow[0] === 'qwen2.5-coder:0.5b', recLow);
+    const recGpu24 = ic78.recommendModels({ ramGb: 64, gpu: 'nvidia', vramGb: 24 });
+    ok('78.4 GPU 24+ ГБ → qwen3.8:27b и gpt-oss:20b',
+      recGpu24[0] === 'qwen3.8:27b' && recGpu24.includes('gpt-oss:20b'), recGpu24);
+    const recGpu12 = ic78.recommendModels({ ramGb: 32, gpu: 'nvidia', vramGb: 16 });
+    ok('78.5 GPU 12–16 ГБ → gemma4:12b и qwen3.5:9b',
+      recGpu12[0] === 'gemma4:12b' && recGpu12.includes('qwen3.5:9b'), recGpu12);
+
+    /* --- 78.6–78.8: предупреждение вместо запрета --- */
+    const catFit = ic78.buildCatalogList({ ramGb: 16, gpu: 'none', vramGb: 0 }, '', []);
+    const big = catFit.models.find((m) => m.id === 'qwen3.8:27b');
+    ok('78.6 модель «не влезает» не исчезает из списка, а помечена fits:false',
+      Boolean(big) && big.fits === false && typeof big.warning === 'string' && big.warning.length > 0,
+      big && { fits: big.fits, warning: big.warning });
+    const searchCode = ic78.buildCatalogList({ ramGb: 16, gpu: 'none', vramGb: 0 }, 'code', []);
+    ok('78.7 поиск по категории фильтрует каталог',
+      searchCode.models.length > 0
+        && searchCode.models.every((m) => (m.tags || []).some((t) => /code/i.test(t))),
+      searchCode.models.map((m) => m.id));
+    const liveAdded = ic78.buildCatalogList({ ramGb: 16, gpu: 'none', vramGb: 0 }, '', ['llama3.3:70b']);
+    ok('78.8 найденное в ollama.com/library попадает в список с fits:null',
+      liveAdded.models.some((m) => m.id === 'llama3.3:70b' && m.fits === null),
+      liveAdded.models.filter((m) => m.id === 'llama3.3:70b'));
+
+    /* --- 78.9–78.12: разбор выбора и сохранение worker.json --- */
+    const models78 = [
+      { id: 'gpt-oss:20b' }, { id: 'qwen2.5-coder:1.5b' }, { id: 'gemma4:12b' },
+    ];
+    ok('78.9 пустой ввод → рекомендация №1',
+      JSON.stringify(ms78.parseSelection('', models78, ['gpt-oss:20b'])) === JSON.stringify(['gpt-oss:20b']));
+    ok('78.10 выбор по номерам и id, дубликаты убираются',
+      JSON.stringify(ms78.parseSelection('2, gpt-oss:20b, 2', models78, ['gpt-oss:20b']))
+        === JSON.stringify(['qwen2.5-coder:1.5b', 'gpt-oss:20b']));
+    ok('78.11 мусор → откат к рекомендации, а не «ничего»',
+      JSON.stringify(ms78.parseSelection('999, abc', models78, ['gpt-oss:20b']))
+        === JSON.stringify(['gpt-oss:20b']));
+    const fam78 = ms78.familiesOf(['gpt-oss:20b', 'gpt-oss:120b', 'qwen2.5-coder:1.5b']);
+    ok('78.12 семейства без тегов и без дублей',
+      JSON.stringify(fam78) === JSON.stringify(['gpt-oss', 'qwen2.5-coder']), fam78);
+
+    const tmpHome78 = fs.mkdtempSync(path.join(os.tmpdir(), 'tarnet-wcfg-'));
+    try {
+      const wfile78 = path.join(tmpHome78, '.tarnet', 'worker.json');
+      fs.mkdirSync(path.dirname(wfile78), { recursive: true });
+      fs.writeFileSync(wfile78, JSON.stringify({ address: '0x' + 'ab'.repeat(20), createdAt: 'x' }));
+      const next78 = wc78.setModels(['gpt-oss:20b', 'qwen2.5-coder:1.5b'], wfile78);
+      const disk78 = JSON.parse(fs.readFileSync(wfile78, 'utf8'));
+      ok('78.13 запись models[] сохраняет address и пишет priority 1..N',
+        disk78.address === '0x' + 'ab'.repeat(20)
+        && disk78.models.length === 2
+        && disk78.models[0].id === 'gpt-oss:20b' && disk78.models[0].priority === 1
+        && disk78.models[0].enabled === true
+        && disk78.models[1].priority === 2,
+        disk78);
+      ok('78.14 мусорный id отбрасывается',
+        JSON.stringify(wc78.parseModelIds('gpt-oss:20b, bad id;rm, gpt-oss:20b'))
+          === JSON.stringify(['gpt-oss:20b']));
+    } finally {
+      fs.rmSync(tmpHome78, { recursive: true, force: true });
+    }
+
+    /* --- 78.15–78.18: воркер читает выбор и объявляет его --- */
+    const en78 = workerMod78.enabledConfiguredModels({
+      models: [
+        { id: 'gemma4:12b', enabled: false, priority: 1 },
+        { id: 'qwen2.5-coder:1.5b', enabled: true, priority: 3 },
+        { id: 'gpt-oss:20b', enabled: true, priority: 2 },
+      ],
+    });
+    ok('78.15 enabled-модели в порядке priority, выключенная не объявляется',
+      JSON.stringify(en78) === JSON.stringify(['gpt-oss:20b', 'qwen2.5-coder:1.5b']), en78);
+    const picked78 = workerMod78.pickConfiguredModel(['gpt-oss:20b', 'qwen2.5-coder:1.5b'], ['qwen2.5-coder:1.5b']);
+    ok('78.16 из настроенных объявляется реально установленная',
+      picked78 === 'qwen2.5-coder:1.5b', picked78);
+    const missing78 = workerMod78.missingConfiguredModels(['gpt-oss:20b', 'qwen2.5-coder:1.5b'], ['qwen2.5-coder:1.5b']);
+    ok('78.17 выбранная, но не установленная, названа отсутствующей',
+      JSON.stringify(missing78) === JSON.stringify(['gpt-oss:20b']), missing78);
+    ok('78.18 пустой список настроенных → null, а не выдумка',
+      workerMod78.pickConfiguredModel([], ['qwen2.5-coder:1.5b']) === null);
+
+    /* --- 78.19–78.24: серверные маршруты каталога и помощников --- */
+    const cat78live = await apiAt(BASE, '/install/catalog?ramGb=16&gpu=none&vramGb=0&live=0');
+    ok('78.19 GET /install/catalog отвечает каталогом под это железо',
+      cat78live.status === 200
+        && Array.isArray(cat78live.body?.models)
+        && cat78live.body.recommended.map((m) => m.id)[0] === 'gpt-oss:20b'
+        && cat78live.body.hardware.ramGb === 16,
+      { status: cat78live.status, rec: (cat78live.body?.recommended || []).map((m) => m.id) });
+    const cat78q = await apiAt(BASE, '/install/catalog?ramGb=8&gpu=none&vramGb=0&q=code&live=0');
+    ok('78.20 GET /install/catalog?q=code фильтрует',
+      cat78q.status === 200 && cat78q.body.models.length > 0
+        && cat78q.body.models.every((m) => (m.tags || []).some((t) => /code/i.test(t))),
+      cat78q.body?.models?.map((m) => m.id));
+    for (const f of ['models-step.js', 'worker-config.js', 'install-catalog.js']) {
+      const h = await apiAt(BASE, `/download/install-helper/${f}`);
+      ok(`78.21 помощник установщика ${f} отдаётся`, h.status === 200 && String(h.body || '').length > 200,
+        { status: h.status, bytes: String(h.body || '').length });
+    }
+    const badH = await apiAt(BASE, '/download/install-helper/..%2Fserver.js');
+    ok('78.22 неизвестный помощник → 404, файловая система не раскрывается',
+      badH.status === 404, badH.status);
+
+    /* --- 78.23–78.28: установщики зовут шаг выбора --- */
+    const bat78 = (await apiAt(BASE, '/install/install.bat')).body || '';
+    const sh78 = (await apiAt(BASE, '/install/install.command')).body || '';
+    ok('78.23 .bat скачивает помощников циклом по трём файлам и зовёт models-step.js',
+      /download\/install-helper\//.test(bat78)
+        && /'install-catalog\.js','worker-config\.js','models-step\.js'/.test(bat78)
+        && /models-step\.js" --api "%API%" --ollama "%OLLAMA_EXE%"/.test(bat78));
+    ok('78.24 .bat сохраняет запасной путь одной модели, если помощник недоступен',
+      bat78.includes(':model_legacy') && bat78.includes('"%OLLAMA_EXE%" pull %MODEL%'));
+    ok('78.25 .command скачивает помощников циклом и зовёт models-step.js',
+      /download\/install-helper\/\$_f/.test(sh78)
+        && /for _f in install-catalog\.js worker-config\.js models-step\.js/.test(sh78)
+        && /models-step\.js" --api "\$API" --ollama "\$OLLAMA_BIN"/.test(sh78));
+    ok('78.26 .command определяет SKIP_MODEL до `set -u`-проверок (дефект 2.31.6)',
+      /^SKIP_MODEL=0$/m.test(sh78));
+    const tplBat78 = fs.readFileSync(path.join(__dirname, 'install', 'install.bat.tpl'), 'utf8');
+    const tplSh78 = fs.readFileSync(path.join(__dirname, 'install', 'install.command.tpl'), 'utf8');
+    ok('78.27 шаблоны не содержат ollama run (headless Ollama не сломан)',
+      !/ollama run/.test(tplBat78) && !/ollama run/.test(tplSh78));
+    ok('78.28 .bat шаблон остаётся чистым ASCII и без CR',
+      tplBat78.split('\n').every((l) => !/[^\x00-\x7F]/.test(l)) && tplBat78.indexOf('\r') === -1);
+
+    /* --- 78.29–78.32: железо и выбор без живого Ollama --- */
+    const hw78 = ms78.detectHardware({ ramGb: 16, gpu: 'none', vramGb: 0 });
+    ok('78.29 detectHardware возвращает RAM/ядра/GPU',
+      hw78.ramGb === 16 && hw78.cpuCores > 0 && hw78.gpu === 'none', hw78);
+    ok('78.30 разбор nvidia-smi и rocm-smi',
+      ms78.parseVramMbFromCsv('8192\n16384\n') === 16384
+        && ms78.parseRocmVramBytes('VRAM Total Memory (B): 17179869184') === 17179869184);
+    ok('78.31 ollama list разбирается на имена, заголовок отброшен',
+      JSON.stringify(ms78.parseOllamaList('NAME\tID\tSIZE\nqwen2.5-coder:1.5b\tabc\t986 MB\ngpt-oss:20b\tdef\t14 GB\n'))
+        === JSON.stringify(['qwen2.5-coder:1.5b', 'gpt-oss:20b']));
+    ok('78.32 isInstalled нормализует имя (двоеточие vs дефис)',
+      ms78.isInstalled('qwen2.5-coder-7b', ['qwen2.5-coder:7b']) === true
+        && ms78.isInstalled('qwen2.5-coder:7b', ['qwen2.5-coder:1.5b']) === false);
+  }
+
   console.log('\n' + '─'.repeat(50));
   console.log(`Итого: ${pass} ✅   ${fail} ❌${skipped ? `   ${skipped} ⏭️  SKIP` : ''}`);
   if (fail) {

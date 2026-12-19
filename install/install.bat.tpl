@@ -175,12 +175,45 @@ if "%SKIP_MODEL%"=="1" (
   echo [3/4] model step skipped
   goto step4
 )
-echo [3/4] Model %MODEL% (about 1 GB, this is the slow part)...
+rem Hardware detection + catalog + choice (2.31.7).
+rem
+rem The rules "which hardware gets which model" live in ONE module on the
+rem server (install-catalog.js) and ONE script that runs here
+rem (models-step.js). cmd cannot merge JSON safely (quoting), and sh has its
+rem own dialect; Node is already installed at step 1/4, so both installers
+rem call the same script. It reads RAM/CPU/GPU (nvidia-smi/rocm-smi),
+rem shows recommended models, lets the person pick, pulls them and writes
+rem models[] into worker.json alongside the existing address.
+rem
+rem The old single-model pull below stays as a fallback: if the helper
+rem cannot be downloaded or fails, install continues exactly as before
+rem instead of stopping a working setup.
+set "MODEL_STEP_OK=0"
+set "HELPER_DIR=%TARNET_DIR%\install"
+if not exist "%HELPER_DIR%" mkdir "%HELPER_DIR%" 2>nul
+echo [3/4] Detecting hardware and loading the model catalog...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; foreach ($f in @('install-catalog.js','worker-config.js','models-step.js')) { try { Invoke-WebRequest -Uri ('%API%/download/install-helper/' + $f) -OutFile (Join-Path '%HELPER_DIR%' $f) -ErrorAction Stop } catch { } }"
+if not exist "%HELPER_DIR%\models-step.js" goto model_legacy
+if not exist "%HELPER_DIR%\worker-config.js" goto model_legacy
+if not exist "%HELPER_DIR%\install-catalog.js" goto model_legacy
+
+"%NODE_EXE%" "%HELPER_DIR%\models-step.js" --api "%API%" --ollama "%OLLAMA_EXE%" --default "%MODEL%" --emit-dir "%TARNET_DIR%"
+if errorlevel 1 goto model_legacy
+
+if exist "%TARNET_DIR%\selected-model.txt" set /p MODEL=<"%TARNET_DIR%\selected-model.txt"
+if exist "%TARNET_DIR%\selected-families.txt" set /p P2P_MODEL_FAMILIES_SEL=<"%TARNET_DIR%\selected-families.txt"
+set "MODEL_STEP_OK=1"
+echo       model selected: %MODEL%
+goto model_done
+
+:model_legacy
+echo [3/4] Model step helper unavailable - falling back to %MODEL%
 "%OLLAMA_EXE%" pull %MODEL%
 if errorlevel 1 (
   echo       model download failed - worker will run without a model
   set "SKIP_MODEL=1"
 )
+:model_done
 
 rem ---------- 4/4 worker ----------
 :step4
@@ -344,6 +377,10 @@ rem The tag is the size of one build, not a node capability: a client asks
 rem "who can run qwen2.5-coder", and a :7b worker must match that query.
 set "P2P_MODEL_FAMILY="
 if not "%MODEL%"=="" for /f "tokens=1 delims=:" %%m in ("%MODEL%") do set "P2P_MODEL_FAMILY=%%m"
+rem If the model step selected several models, announce ALL their families,
+rem not only the primary one: a node that runs gpt-oss and qwen must be found
+rem by a client asking for either (2.31.7).
+if defined P2P_MODEL_FAMILIES_SEL set "P2P_MODEL_FAMILY=%P2P_MODEL_FAMILIES_SEL%"
 
 rem Declaring a model that failed to install would put a capability in the
 rem DHT that nobody can serve: a client arrives with a task and nothing

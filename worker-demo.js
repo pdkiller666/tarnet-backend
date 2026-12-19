@@ -189,11 +189,77 @@ function cloudDefaultModel(cloudBackend) {
   return null;
 }
 
+/* Выбор моделей из `~/.tarnet/worker.json` (2.31.7).
+ *
+ * Установщик пишет туда `models: [{id, enabled, priority}]`; до этой правки
+ * воркер читал из файла только `address`, и выбор, сделанный при установке,
+ * никак не влиял на то, какую модель ПК объявляет сети.
+ *
+ * Чтение файла — при каждом отчёте (файл маленький): так ручная правка
+ * `worker.json` подхватывается без перезапуска воркера. Битый файл — это
+ * «модели не настроены», а не падение. */
+const WORKER_CONFIG_FILE = path.join(os.homedir(), '.tarnet', 'worker.json');
+const CONFIG_MODEL_RE = /^[A-Za-z0-9._:\/-]{1,120}$/;
+
+function readWorkerConfig(file = WORKER_CONFIG_FILE) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch (_e) { return {}; }
+}
+
+/* Включённые модели в порядке приоритета. `enabled: false` — пауза, модель
+ * не объявляется. Сортировка устойчивая: одинаковый priority сохраняет
+ * порядок записи. */
+function enabledConfiguredModels(cfg) {
+  const arr = cfg && Array.isArray(cfg.models) ? cfg.models : [];
+  const withIdx = arr
+    .map((m, i) => ({ m, i }))
+    .filter(({ m }) => m && typeof m.id === 'string' && CONFIG_MODEL_RE.test(m.id)
+      && m.enabled !== false && m.enabled !== 0);
+  withIdx.sort((a, b) => {
+    const pa = Number.isFinite(Number(a.m.priority)) ? Number(a.m.priority) : Number.MAX_SAFE_INTEGER;
+    const pb = Number.isFinite(Number(b.m.priority)) ? Number(b.m.priority) : Number.MAX_SAFE_INTEGER;
+    return pa - pb || a.i - b.i;
+  });
+  return withIdx.map(({ m }) => m.id);
+}
+
+/* Какую из настроенных моделей объявить: первую, реально установленную в
+ * Ollama. Пустой список — не ошибка (старый формат worker.json). Если
+ * установленных нет, возвращаем первую настроенную, чтобы отчёт назвал
+ * причину «model_missing», а не спрятал её под env-дефолт. */
+function pickConfiguredModel(configured, installedModels) {
+  const conf = Array.isArray(configured) ? configured : [];
+  if (!conf.length) return null;
+  const list = Array.isArray(installedModels) ? installedModels : [];
+  for (const id of conf) {
+    const want = normalizeModelName(id);
+    const hit = list.find((t) => normalizeModelName(t) === want)
+      || list.find((t) => normalizeModelName(t).replace(/latest$/, '') === want.replace(/latest$/, ''));
+    if (hit) return hit;
+  }
+  return conf[0];
+}
+
+function missingConfiguredModels(configured, installedModels) {
+  const list = Array.isArray(installedModels) ? installedModels : [];
+  return (Array.isArray(configured) ? configured : []).filter((id) => !list.some(
+    (t) => normalizeModelName(t) === normalizeModelName(id)
+      || normalizeModelName(t).replace(/latest$/, '') === normalizeModelName(id).replace(/latest$/, ''),
+  ));
+}
+
 async function workerModelReport() {
   const installedModels = await ollamaTags();
   const cloudBackend = cloudBackendName();
+  const configured = enabledConfiguredModels(readWorkerConfig());
+  /* Явный выбор из worker.json главнее env: `start.cmd`/`start.sh` ставят
+   * TARNET_MODEL из установщика, и при смене выбора в файле env иначе
+   * перебивал бы его навсегда. */
+  const declared = configured.length ? pickConfiguredModel(configured, installedModels) : MODEL;
   const served = pickServedModel({
-    declared: MODEL,
+    declared,
     installedModels,
     cloudBackend,
     cloudDefault: cloudDefaultModel(cloudBackend),
@@ -204,6 +270,8 @@ async function workerModelReport() {
     cloudBackend,
     model: served.model,
     modelWhy: served.why,
+    configuredModels: configured,
+    missingConfigured: configured.length ? missingConfiguredModels(configured, installedModels) : [],
   };
 }
 
@@ -295,17 +363,24 @@ function workerAddress() {
 
   const dir = path.join(os.homedir(), '.tarnet');
   const file = path.join(dir, 'worker.json');
+  let saved = {};
   try {
     if (fs.existsSync(file)) {
-      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      saved = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
       if (ADDRESS_RE.test(saved.address || '')) return String(saved.address).toLowerCase();
     }
-  } catch (_e) { /* файл битый — создадим новый */ }
+  } catch (_e) { saved = {}; /* файл битый — создадим новый */ }
 
   const addr = '0x' + nodeCrypto.randomBytes(20).toString('hex');
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ address: addr, createdAt: new Date().toISOString() }, null, 2));
+    /* Поля, которые уже лежат в файле (2.31.7: `models`, которые записал
+     * установщик), обязаны сохраниться: раньше здесь писался объект с
+     * одним `address`, и первый же запуск воркера стирал выбор моделей,
+     * сделанный при установке. */
+    const next = { ...(saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}),
+      address: addr, createdAt: new Date().toISOString() };
+    fs.writeFileSync(file, JSON.stringify(next, null, 2));
     fs.chmodSync(file, 0o600);
   } catch (e) {
     log(`не смог сохранить адрес (${e.message}) — при следующем запуске будет новый`);
@@ -1607,7 +1682,21 @@ async function main() {
   const addrSource = envAddress() ? 'из переменной окружения'
     : (fs.existsSync(path.join(os.homedir(), '.tarnet', 'worker.json')) ? 'из ~/.tarnet/worker.json' : 'сгенерирован сейчас');
   console.log(`  источник: ${addrSource}`);
-  console.log(`  модель:  ${MODEL}`);
+  /* Выбор моделей из worker.json (2.31.7): если установщик записал models[],
+   * видно, что именно объявляет этот ПК, и отдельной строкой — что выбрано,
+   * но не найдено в Ollama. Молчаливый выбор несуществующей модели — ровно
+   * тот тихий fallback, от которого избавлялись в 2.31.6. */
+  const _configuredAtStart = enabledConfiguredModels(readWorkerConfig());
+  const _installedAtStart = await ollamaTags();
+  if (_configuredAtStart.length) {
+    console.log(`  модели:  ${_configuredAtStart.join(', ')}`);
+    const _missingAtStart = missingConfiguredModels(_configuredAtStart, _installedAtStart);
+    if (_missingAtStart.length) {
+      console.log(`  ВНИМАНИЕ: нет в Ollama (объявлены не будут): ${_missingAtStart.join(', ')}`);
+    }
+  } else {
+    console.log(`  модель:  ${MODEL}`);
+  }
   const backend = GROQ_KEY ? 'groq' : (OPENROUTER_KEY ? 'openrouter' : 'ollama (или fallback)');
   console.log(`  бэкенд:  ${backend}`);  console.log('');
   /* Локальный вход для p2p-транспорта поднимаем ДО сети: он не зависит
@@ -2309,6 +2398,8 @@ function stopP2pChild() {
 
 module.exports = {
   normalizeModelName, resolveOllamaModel, ollamaTags, workerModelReport, pickServedModel,
+  /* Выбор моделей из worker.json (2.31.7) — наружу для приёмки без Ollama. */
+  readWorkerConfig, enabledConfiguredModels, pickConfiguredModel, missingConfiguredModels,
   cloudDefaultModel, generate, main,
   startP2pExecutor, P2P_EXEC_FILE,
   /* Запуск libp2p отдельным процессом по флагу `--p2p` (2.22.6). */

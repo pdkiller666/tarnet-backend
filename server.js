@@ -28,6 +28,10 @@ const { CumulativeLedger, receiptPayload, epochState, releasedFor, bumpEpoch } =
 const { getGenesisHash, verifyWorkerDagChain } = require('./dag-chain');
 const workerBox = require('./worker-box');
 const LLM = require('./llm-adapter');
+/* Каталог моделей для установщика (2.31.7): детект железа → рекомендации.
+ * Один модуль на сервер и приёмку, чтобы лестница «железо → модель» не
+ * разъехалась между двумя копиями правил. */
+const { installCatalog } = require('./install-catalog');
 /* Conversation Memory (2.29.1). Один модуль на сервер и воркер: форму
  * истории и оценку токенов нельзя держать в двух копиях — они разойдутся
  * ровно на том поле, которое сверяется хешем промпта. */
@@ -3651,6 +3655,35 @@ app.get('/download/worker.js', (_req, res) => {
   res.sendFile(file);
 });
 
+/* Скрипты шага выбора модели (2.31.7).
+ *
+ * Почему отдельными файлами, а не куском .bat: установщик обязан
+ * определить RAM/GPU/VRAM, спросить человека и записать `worker.json`.
+ * В cmd это экранирование кавычек и слияние с существующим JSON, где уже
+ * лежит address; в sh — свой диалект. Node у установщика УЖЕ есть (шаг 1/4),
+ * поэтому оба установщика зовут один и тот же скрипт: одно поведение и
+ * один список моделей на Windows и macOS/Linux.
+ *
+ * Файлы не персональные (без адреса), отдаются как есть из install/. */
+const INSTALL_HELPER_FILES = {
+  'models-step.js': 'models-step.js',
+  'worker-config.js': 'worker-config.js',
+  /* Тот же модуль, что у сервера: установщик кладёт его рядом с
+   * models-step.js, чтобы шаг выбора работал и без сети. */
+  'install-catalog.js': '../install-catalog.js',
+};
+
+app.get('/download/install-helper/:file', (req, res) => {
+  const file = String(req.params.file || '');
+  const real = INSTALL_HELPER_FILES[file];
+  if (!real) return res.status(404).json({ error: 'unknown_install_helper', want: Object.keys(INSTALL_HELPER_FILES) });
+  const p = path.resolve(INSTALL_DIR, real);
+  if (!fs.existsSync(p)) return res.status(503).json({ error: 'install_helper_missing', file: real });
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(p);
+});
+
 /* ===== p2p-node для установщика (2.22.7) =====
  *
  * ЗАЧЕМ. Флаг `--p2p` (2.22.6) поднимает libp2p отдельным процессом, но
@@ -3772,6 +3805,34 @@ function renderInstaller(templateName, addr) {
 
   return text;
 }
+
+/* Каталог моделей для установщика (2.31.7).
+ *
+ * Объявлен ДО `/install/:file`: Express матчит по порядку, и иначе запрос
+ * `/install/catalog` попал бы в `:file` и получил 404 «unknown installer».
+ *
+ * Скрипт установщика (`install/models-step.js`) зовёт этот адрес с уже
+ * определённым железом; правила «какое железо — какие модели» живут в
+ * `install-catalog.js`, одном модуле на сервер, установщик и приёмку.
+ * Поиск по каталогу (`q`) идёт в ollama.com/library с таймаутом 2 с: сеть
+ * недоступна — отдаётся курированный список, установка не блокируется. */
+app.get('/install/catalog', async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim().slice(0, 40);
+    const live = String(req.query.live || '1') !== '0';
+    const out = await installCatalog({
+      ramGb: Number(req.query.ramGb) || 0,
+      gpu: String(req.query.gpu || 'none'),
+      vramGb: Number(req.query.vramGb) || 0,
+      q,
+      live,
+    });
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.json(out);
+  } catch (e) {
+    return res.status(500).json({ error: 'install_catalog_failed', detail: e.message });
+  }
+});
 
 app.get('/install/:file', (req, res) => {
   const which = String(req.params.file || '').toLowerCase();
