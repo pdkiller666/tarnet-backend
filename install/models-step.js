@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-/* models-step.js — шаг выбора модели в установщике (2.31.7).
+/* models-step.js — шаг выбора модели в установщике (2.31.8).
  *
  * ЗАЧЕМ ОТДЕЛЬНЫЙ СКРИПТ, А НЕ КУСОК .bat / .sh.
  * Шаг делает четыре разные вещи: считает железо (RAM, ядра, GPU/VRAM),
@@ -321,7 +321,7 @@ async function main() {
     const chosen = parseSelection(raw, catalog.models, catalog.recommended);
 
     /* Если пользователь не трогал выбор и передана модель по умолчанию,
-     * она главнее: это тот же путь, что был у установщика до 2.31.7. */
+     * она главнее: это тот же путь, что был у установщика до 2.31.8. */
     if (!String(raw || '').trim() && defModel) {
       if (catalog.models.some((m) => m.id === defModel)) {
         chosen.length = 0;

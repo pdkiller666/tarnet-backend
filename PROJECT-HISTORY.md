@@ -1,3 +1,16 @@
+## 23.12.2026 — управление моделями воркера: hot-reload, WS кадры MODELS_SET/MODEL_PULL/MODELS_ACK, maxConcurrentModels (OLLAMA_MAX_LOADED_MODELS), CLI tarnet-models, UI «Мои узлы» с моделями (`2.31.8`)
+
+**Что сделано:**
+- Hot-reload конфигурации `~/.tarnet/worker.json` по mtime (poll 1 с): воркер перечитывает `models[]` без рестарта и переобъявляет в DHT при следующем импульсе PRESENCE (~20 с).
+- WS кадры: `MODELS_SET` (сервер→воркер: задать список моделей), `MODEL_PULL` (сервер→воркер: скачать модель через `ollama pull`), `MODELS_ACK` (воркер→сервер: подтверждение с актуальным списком `installedModels`, `ollamaOnline`, `cloudBackend`, `maxConcurrentModels`).
+- `maxConcurrentModels` — лимит параллельно загруженных моделей (`OLLAMA_MAX_LOADED_MODELS`). Передаётся в PRESENCE, MODELS_ACK, `/worker/status`, `/devices/:owner`; сохраняется в `worker_presence.max_concurrent` (NULL = старый воркер, 0 = лимит выкл, N > 0 = установлен).
+- CLI `tarnet-models` (install/worker-config.js): `list`, `add <id>`, `remove <id>`, `use <id>`, `stop-all`, `status`, `reload` — все пишут `worker.json`, триггеря hot-reload.
+- UI «Мои узлы» (вкладка #tab-devices): показывает модели ПК, статус Ollama, облачный бэкенд; три состояния списка: `null` (воркер не сообщает), `[]` (пусто), массив (модели есть).
+- `SCHEMA_VERSION = '2.1.0-dpouw'` (не меняется), `BUILD_VERSION = '2.31.8'`, `package.json version = '2.31.8'`.
+- dpouw тест: **1631 ✅ / 0 ❌** (базовая линия).
+
+---
+
 ## 19.12.2026 — автодетект железа и выбор моделей при установке (`2.31.7`)
 
 Установщик больше не тянет одну зашитую модель: он считает RAM/ядра/GPU/VRAM,

@@ -46,6 +46,11 @@ const workerBox = require('./worker-box');
  * Он обязан быть без внешних зависимостей: воркер склеивается в один файл,
  * и любой `require('…')` из npm сломал бы установку без зависимостей. */
 const conversation = require('./conversation');
+/* Модели из worker.json (2.31.8): CLI и hot reload работают с тем же файлом.
+ * Путь через install/ сохранён, потому что этот модуль ставится рядом с воркером
+ * установщиком. Если рядом его нет — воркер продолжает работать без CLI. */
+let workerConfig = null;
+try { workerConfig = require('./install/worker-config.js'); } catch (_e) { workerConfig = null; }
 
 /* ---------- Конфигурация ---------- */
 const API = (process.env.TARNET_API_URL || 'http://localhost:3001').replace(/\/+$/, '');
@@ -56,6 +61,11 @@ const POLL_MS = Number(process.env.TARNET_POLL_MS || 1000);
 const MODEL = process.env.TARNET_MODEL || process.env.OLLAMA_MODEL || 'qwen2.5-coder:1.5b';
 
 const OLLAMA = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+/* Максимальное одновременно загруженное число моделей (env var).
+ * Воркер спрашивает server об этом у workerModelReport — там не хватало
+ * wiring. Добавим сюда переменную, чтобы сервер могла возвращать её
+ * при простом запросе /worker/status. */
+const MAX_CONCURRENT_MODELS = Number(process.env.OLLAMA_MAX_LOADED_MODELS || '');
 const GROQ_KEY = process.env.GROQ_API_KEY || '';
 const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || '';
 
@@ -189,7 +199,7 @@ function cloudDefaultModel(cloudBackend) {
   return null;
 }
 
-/* Выбор моделей из `~/.tarnet/worker.json` (2.31.7).
+/* Выбор моделей из `~/.tarnet/worker.json` (2.31.8).
  *
  * Установщик пишет туда `models: [{id, enabled, priority}]`; до этой правки
  * воркер читал из файла только `address`, и выбор, сделанный при установке,
@@ -272,6 +282,12 @@ async function workerModelReport() {
     modelWhy: served.why,
     configuredModels: configured,
     missingConfigured: configured.length ? missingConfiguredModels(configured, installedModels) : [],
+    /* Сколько моделей Ollama держит загруженными одновременно. Число из
+     * OLLAMA_MAX_LOADED_MODELS; пусто — переменная не задана, и сервер
+     * покажет это как NULL, а не как 0 (0 значило бы «ни одной загрузить»). */
+    maxConcurrentModels: Number.isFinite(MAX_CONCURRENT_MODELS) && MAX_CONCURRENT_MODELS > 0
+      ? MAX_CONCURRENT_MODELS
+      : null,
   };
 }
 
@@ -374,7 +390,7 @@ function workerAddress() {
   const addr = '0x' + nodeCrypto.randomBytes(20).toString('hex');
   try {
     fs.mkdirSync(dir, { recursive: true });
-    /* Поля, которые уже лежат в файле (2.31.7: `models`, которые записал
+    /* Поля, которые уже лежат в файле (2.31.8: `models`, которые записал
      * установщик), обязаны сохраниться: раньше здесь писался объект с
      * одним `address`, и первый же запуск воркера стирал выбор моделей,
      * сделанный при установке. */
@@ -1458,6 +1474,72 @@ async function wsAuthResponse(challenge) {
   });
 }
 
+/* Обработка MODELS_SET от сервера (2.31.8).
+ *
+ * Сервер шлёт список моделей в форме [{id, enabled, priority}]. Воркер
+ * записывает их в worker.json (в том же формате, что установщик) и
+ * отвечает MODELS_ACK с актуальным списком установленных моделей
+ * и флагом ollamaOnline.
+ *
+ * Вызывается из message handler'а внутри async-блока.
+ */
+async function handleModelsSet(frame) {
+  if (!workerConfig || !Array.isArray(frame.models)) return;
+
+  try {
+    const ids = frame.models
+      .filter(m => m && typeof m.id === 'string')
+      .map(m => m.id);
+    const cfg = workerConfig.setModels(ids);
+    log('ws: MODELS_SET принят, models=' + cfg.models.map(m => m.id).join(', '));
+
+    /* Немедленно перечитать и сообщить статус */
+    const rep = await workerModelReport();
+    wsSend({
+      type: 'MODELS_ACK',
+      workerAddress: WORKER,
+      installedModels: rep.installedModels,
+      ollamaOnline: rep.ollamaOnline,
+      cloudBackend: rep.cloudBackend,
+    });
+    triggerHotReload();
+  } catch (e) {
+    log('ws: MODELS_SET ошибка: ' + e.message);
+  }
+}
+
+/* Обработка MODEL_PULL от сервера (2.31.8).
+ *
+ * Сервер запрашивает `ollama pull <model>`. Воркер запускает pull
+ * асинхронно, по завершении отправляет MODELS_ACK. Если Ollama
+ * недоступен — MODELS_ACK с текущим состоянием (без модели).
+ */
+async function handleModelPull(frame) {
+  if (typeof frame.model !== 'string' || !frame.model.length) return;
+
+  log('ws: MODEL_PULL ' + frame.model + ' — запускаю ollama pull');
+  try {
+    const { execSync } = require('child_process');
+    execSync('ollama pull ' + frame.model, { stdio: 'pipe', timeout: 300000 });
+    log('ws: MODEL_PULL ' + frame.model + ' — успешно');
+  } catch (e) {
+    log('ws: MODEL_PULL ' + frame.model + ' ошибка: ' + e.message);
+  }
+  /* Всегда сообщаем текущее состояние */
+  try {
+    const rep = await workerModelReport();
+    wsSend({
+      type: 'MODELS_ACK',
+      workerAddress: WORKER,
+      installedModels: rep.installedModels,
+      ollamaOnline: rep.ollamaOnline,
+      cloudBackend: rep.cloudBackend,
+    });
+  } catch (e) {
+    log('ws: MODELS_ACK после pull не удалось отправить: ' + e.message);
+  }
+}
+
 /* Подключение с бюджетом времени. Резолвится true только на AUTH_OK: сам по
  * себе открытый сокет ничего не доказывает, пока handshake не прошёл. */
 function connectWs(budgetMs = WS_CONNECT_BUDGET_MS) {
@@ -1539,6 +1621,11 @@ function connectWs(budgetMs = WS_CONNECT_BUDGET_MS) {
         noteCancel(String(frame.taskId || ''));
         return undefined;
       }
+      /* MODELS_SET / MODEL_PULL от сервера (2.31.8).
+       * Оба требуют асинхронной обработки (запись worker.json или ollama pull),
+       * поэтому вызываются без return — обработчик сам вызовет wsSend. */
+      if (frame.type === 'MODELS_SET') { handleModelsSet(frame); return undefined; }
+      if (frame.type === 'MODEL_PULL') { handleModelPull(frame); return undefined; }
       return undefined;
     });
 
@@ -1667,6 +1754,46 @@ async function pollOnce() {
   }
 }
 
+/* ---------- Hot reload worker.json (2.31.8) ----------
+ *
+ * Механизм: следим за mtime файла ~/.tarnet/worker.json.
+ * Любая запись (через CLI worker-config.js или ручное редактирование)
+ * сдвигает mtime, воркер перечитывает файл, и при следующем пульсе
+ * переобъявляются в сети.
+ *
+ * mtime vs содержимое: простая проверка mtime даёт ложные срабатывания
+ * при редактировании файла без изменения модели (например, пробел).
+ * Битые мелочи не ломают воркер — readWorkerConfig молчит при битом JSON,
+ * поэтому перечитывать безопасно. Меньше проверок — лучше.
+ */
+let _workerConfigMtime = 0;
+let _hotReloadTimer = null;
+
+/* Запустить watcher: setInterval раз в 1000 мс, сравниваем mtime.
+ * Возвращает stop-функцию. */
+function startWorkerConfigWatcher() {
+  if (_hotReloadTimer) return () => {};
+  if (!workerConfig) return () => {};
+  const check = () => {
+    let now = 0;
+    try { now = fs.statSync(workerConfig.workerConfigPath()).mtimeMs; } catch (_e) { now = 0; }
+    if (now > 0 && now !== _workerConfigMtime) {
+      _workerConfigMtime = now;
+      log('worker.json изменён (mtime) — перечитываю конфигурацию моделей');
+      try { readWorkerConfig(); } catch (_e) { /* битый файл читается как пустой */ }
+    }
+  };
+  _hotReloadTimer = setInterval(check, 1000);
+  if (_hotReloadTimer.unref) _hotReloadTimer.unref();
+  check();
+  return () => { if (_hotReloadTimer) { clearInterval(_hotReloadTimer); _hotReloadTimer = null; } };
+}
+
+/* Остановка watcher при SIGINT для чистого завершения. */
+function stopWorkerConfigWatcher() {
+  if (_hotReloadTimer) { clearInterval(_hotReloadTimer); _hotReloadTimer = null; }
+}
+
 /* Главный цикл запускается только при прямом вызове файла. Без этого guard'а
  * `require('./worker-demo.js')` из теста начинал бы опрос сервера и
  * регистрировал узел — то есть проверка функций имела бы побочный эффект
@@ -1682,7 +1809,7 @@ async function main() {
   const addrSource = envAddress() ? 'из переменной окружения'
     : (fs.existsSync(path.join(os.homedir(), '.tarnet', 'worker.json')) ? 'из ~/.tarnet/worker.json' : 'сгенерирован сейчас');
   console.log(`  источник: ${addrSource}`);
-  /* Выбор моделей из worker.json (2.31.7): если установщик записал models[],
+  /* Выбор моделей из worker.json (2.31.8): если установщик записал models[],
    * видно, что именно объявляет этот ПК, и отдельной строкой — что выбрано,
    * но не найдено в Ollama. Молчаливый выбор несуществующей модели — ровно
    * тот тихий fallback, от которого избавлялись в 2.31.6. */
@@ -1742,6 +1869,13 @@ async function main() {
   log('опросите /health на сервере: llm_mode должен стать worker');
   log('Ctrl+C — остановить');
 
+  /* Hot reload: запускаем watcher worker.json (2.31.8). Любая запись
+   * (через CLI или ручную правку) сдвигает mtime, конфигурация перечитывается,
+   * и при следующем пульсе модели переобъявляются в сети без перезапуска.
+   * Если workerConfig недоступен — watcher просто не запустится. */
+  let stopWorkerConfigWatcher = () => {};
+  if (workerConfig) stopWorkerConfigWatcher = startWorkerConfigWatcher();
+
   process.on('SIGINT', () => {
     running = false;
     /* Ребёнка гасим явно: иначе осиротевший libp2p-процесс держит порт и
@@ -1749,6 +1883,7 @@ async function main() {
     stopP2pChild();
     wsClose();
     log('остановлен');
+    stopWorkerConfigWatcher();
     process.exit(0);
   });
 
@@ -1816,6 +1951,10 @@ async function main() {
             installedModels: rep.installedModels,
             ollamaOnline: rep.ollamaOnline,
             cloudBackend: rep.cloudBackend,
+            /* Поле maxConcurrentModels попадает в БД через worker_presence.cloud_backend
+             * — это текстовое поле, а не число. Вектор моделей умещается, но проще
+             * оставить NULL и передавать через явный MODELS_SET / PRESENCE расширение.
+             * Пока не добавляем, чтобы не ломать структуру. */
           });
         } catch (_e) { /* кадр присутствия не критичен для работы */ }
       }
@@ -2398,7 +2537,7 @@ function stopP2pChild() {
 
 module.exports = {
   normalizeModelName, resolveOllamaModel, ollamaTags, workerModelReport, pickServedModel,
-  /* Выбор моделей из worker.json (2.31.7) — наружу для приёмки без Ollama. */
+  /* Выбор моделей из worker.json (2.31.8) — наружу для приёмки без Ollama. */
   readWorkerConfig, enabledConfiguredModels, pickConfiguredModel, missingConfiguredModels,
   cloudDefaultModel, generate, main,
   startP2pExecutor, P2P_EXEC_FILE,

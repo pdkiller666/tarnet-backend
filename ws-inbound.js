@@ -335,6 +335,42 @@ class WsInbound {
     return sent;
   }
 
+  /* Установить список моделей у воркера (2.31.8).
+   *
+   * Сервер → воркер кадр MODELS_SET с новым списком моделей
+   * (формат [{id, enabled, priority}]). Воркер записывает их в worker.json
+   * и отправляет MODELS_ACK обратно.
+   *
+   * Повторные вызовы с тем же списком игнорируются: воркер не должен
+   * перезаписывать своё config без команды.
+   */
+  sendModelsSet(workerAddress, models) {
+    const addr = String(workerAddress || '').toLowerCase();
+    const w = this.workers.get(addr);
+    if (!w || w.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      w.ws.send(JSON.stringify({ type: 'MODELS_SET', models, at: Date.now() }));
+      this.log('ws: MODELS_SET -> ' + addr.slice(0, 10) + '... models=' + (Array.isArray(models) ? models.length : 0));
+      return true;
+    } catch (_e) { return false; }
+  }
+
+  /* Запросить скачивание модели (ollama pull) у воркера (2.31.8).
+   *
+   * Сервер → воркер кадр MODEL_PULL с именем модели. Воркер запускает
+   * `ollama pull <model>`, а при успехе — MODELS_ACK со свежим списком.
+   */
+  requestModelPull(workerAddress, model) {
+    const addr = String(workerAddress || '').toLowerCase();
+    const w = this.workers.get(addr);
+    if (!w || w.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      w.ws.send(JSON.stringify({ type: 'MODEL_PULL', model, at: Date.now() }));
+      this.log('ws: MODEL_PULL -> ' + addr.slice(0, 10) + '... model=' + model);
+      return true;
+    } catch (_e) { return false; }
+  }
+
   /* Выбор воркера под задачу. Приоритет — наименее загруженный по inflight,
    * при равенстве — по адресу, чтобы порядок был воспроизводим и тест не
    * зависел от порядка вставки в Map.
@@ -464,6 +500,7 @@ class WsInbound {
     if (frame.type === 'ERROR') return this._onError(ws, frame);
     if (frame.type === 'PONG') return this._touch(ws);
     if (frame.type === 'PRESENCE') return this._onPresence(ws, frame);
+    if (frame.type === 'MODELS_ACK') return this._onModelsAck(ws, frame);
     if (frame.type === 'HELLO') {
       // Клиент может поздороваться сам — это не ошибка, просто игнорируем:
       // challenge уже отправлен сервером и он единственный источник nonce.
@@ -488,6 +525,59 @@ class WsInbound {
       w.lastPong = Date.now();
       w.lastPresenceWrite = w.lastPong;
     }
+    return undefined;
+  }
+
+  /* Подтверждение обновления моделей от воркера (2.31.8).
+   *
+   * Сервер шлёт MODELS_SET или MODEL_PULL, воркер отвечает MODELS_ACK
+   * с новым списком installedModels и флагом ollamaOnline. Это позволяет
+   * серверу мгновенно обновить /worker/status и PWA, а не ждать
+   * следующего пульса (20 с по WS, 1 с по HTTP).
+   *
+   * Ошибки (bad JSON, модель не найдена) не критичны: воркер может
+   * просто не успеть скачать или Ollama недоступна — тогда он пришлёт
+   * пустой список и ollamaOnline=false, и сервер корректно отразит это. */
+  _onModelsAck(ws, frame) {
+    const st = ws._wsAuth;
+    if (!st || !st.authenticated) return this._fail(ws, 'AUTH_REQUIRED');
+    const workerAddress = st.address;
+
+    /* Новый список установленных моделей — может быть null (воркер не прислал),
+     * [] (явно ничего не установлено), или массив строк. */
+    const installedModels = Array.isArray(frame.installedModels)
+      ? frame.installedModels.filter((m) => typeof m === 'string' && m.length && m.length <= 200).slice(0, 64)
+      : null;
+
+    const ollamaOnline = typeof frame.ollamaOnline === 'boolean' ? (frame.ollamaOnline ? 1 : 0) : null;
+    const cloudBackend = typeof frame.cloudBackend === 'string'
+      ? frame.cloudBackend.slice(0, 32)
+      : null;
+    /* Лимит параллельно загруженных моделей (OLLAMA_MAX_LOADED_MODELS).
+     * null — воркер про лимит не сообщает; число — сообщает конкретное
+     * значение (0 значит «лимит выключен»). Разделение NULL/0 то же, что у
+     * installedModels: молчание старой версии нельзя выдать за «0 моделей». */
+    const maxConcurrentModels = Number.isFinite(frame.maxConcurrentModels) && frame.maxConcurrentModels >= 0
+      ? Math.floor(frame.maxConcurrentModels)
+      : null;
+
+    /* Зеркалим в памяти то же, что пишем в присутствие: иначе выбор воркера
+     * под запрошенную модель увидит изменения мгновенно. */
+    const w = this.workers.get(workerAddress);
+    if (w && w.meta) {
+      if (installedModels !== null) w.meta.installedModels = installedModels;
+      if (maxConcurrentModels !== null) w.meta.maxConcurrentModels = maxConcurrentModels;
+    }
+
+    this._markPresence(workerAddress, {
+      model: w?.meta?.model || null,
+      installedModels,
+      ollamaOnline: typeof frame.ollamaOnline === 'boolean' ? frame.ollamaOnline : null,
+      cloudBackend,
+      maxConcurrentModels,
+    });
+
+    this.log(`ws: MODELS_ACK от ${workerAddress.slice(0, 10)}… models=${installedModels ? installedModels.length : 'NULL'} ollamaOnline=${ollamaOnline}`);
     return undefined;
   }
 
@@ -624,17 +714,24 @@ class WsInbound {
     const cloudBackend = typeof frame.cloudBackend === 'string'
       ? frame.cloudBackend.slice(0, 32)
       : null;
+    /* Лимит параллельно загруженных моделей (OLLAMA_MAX_LOADED_MODELS).
+     * null — воркер про лимит не сообщает; 0 — лимит выключен; N > 0 — установлен.
+     * COALESCE в SQL оставит старое значение, если пришло null (старая версия). */
+    const maxConcurrent = Number.isFinite(frame.maxConcurrentModels) && frame.maxConcurrentModels >= 0
+      ? Math.floor(frame.maxConcurrentModels)
+      : null;
     try {
       this.run(
-        `INSERT INTO worker_presence (workerAddress, model, lastSeenAt, polls, installed_models, ollama_online, cloud_backend)
-         VALUES (?, ?, ?, 1, ?, ?, ?)
+        `INSERT INTO worker_presence (workerAddress, model, lastSeenAt, polls, installed_models, ollama_online, cloud_backend, max_concurrent)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?)
          ON CONFLICT(workerAddress) DO UPDATE SET
            lastSeenAt = excluded.lastSeenAt,
            model = COALESCE(excluded.model, worker_presence.model),
            installed_models = COALESCE(excluded.installed_models, worker_presence.installed_models),
            ollama_online = COALESCE(excluded.ollama_online, worker_presence.ollama_online),
-           cloud_backend = COALESCE(excluded.cloud_backend, worker_presence.cloud_backend)`,
-        [workerAddress, model, now, list === null ? null : JSON.stringify(list), online, cloudBackend],
+           cloud_backend = COALESCE(excluded.cloud_backend, worker_presence.cloud_backend),
+           max_concurrent = COALESCE(excluded.max_concurrent, worker_presence.max_concurrent)`,
+        [workerAddress, model, now, list === null ? null : JSON.stringify(list), online, cloudBackend, maxConcurrent],
       );
     } catch (_e) { /* присутствие не критично для handshake */ }
   }

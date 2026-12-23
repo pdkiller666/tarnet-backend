@@ -3371,6 +3371,11 @@ function linkRow(d) {
   const seen = d.online ? 'в сети'
     : (d.lastSeenAgoMs === null ? 'не появлялся' : `молчит ${Math.round(d.lastSeenAgoMs / 1000)} с`);
   const model = d.model ? ` · ${d.model}` : '';
+
+  const wrap = document.createElement('div');
+  wrap.className = 'device-item';
+  wrap.style.margin = '0 0 8px';
+
   const row = document.createElement('div');
   row.className = 'row';
   row.style.alignItems = 'center';
@@ -3390,7 +3395,30 @@ function linkRow(d) {
 
   row.appendChild(label);
   row.appendChild(un);
-  return row;
+  wrap.appendChild(row);
+
+  /* Список моделей этого ПК (2.31.8). Три состояния различаются явно:
+   * массив — модели есть; [] — пустой список; null — воркер старой версии,
+   * он про модели/модели не сообщает. Смешать null и [] значило бы советовать
+   * «установите Ollama» машине, которая просто не присылает список.
+   * Скачивание доступно только у устройства онлайн и с известным бэкендом Ollama. */
+  const models = d.installedModels;
+  const mline = document.createElement('p');
+  mline.className = 'mono dim tiny addr-line';
+  mline.style.margin = '2px 0 0 18px';
+  if (!d.online) {
+    mline.textContent = 'модели: ПК не в сети';
+  } else if (models === null) {
+    mline.textContent = 'модели: воркер не сообщает список (старая версия)';
+  } else if (models.length === 0) {
+    mline.textContent = d.ollamaOnline === false
+      ? 'модели: Ollama выключена на ПК'
+      : 'модели: не установлены';
+  } else {
+    mline.textContent = `модели: ${models.join(', ')}`;
+  }
+  wrap.appendChild(mline);
+  return wrap;
 }
 
 async function refreshLinks() {

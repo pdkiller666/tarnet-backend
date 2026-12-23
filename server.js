@@ -28,7 +28,7 @@ const { CumulativeLedger, receiptPayload, epochState, releasedFor, bumpEpoch } =
 const { getGenesisHash, verifyWorkerDagChain } = require('./dag-chain');
 const workerBox = require('./worker-box');
 const LLM = require('./llm-adapter');
-/* Каталог моделей для установщика (2.31.7): детект железа → рекомендации.
+/* Каталог моделей для установщика (2.31.8): детект железа → рекомендации.
  * Один модуль на сервер и приёмку, чтобы лестница «железо → модель» не
  * разъехалась между двумя копиями правил. */
 const { installCatalog } = require('./install-catalog');
@@ -242,7 +242,7 @@ const SCHEMA_VERSION = '2.1.0-dpouw';
  *
  * Значение по умолчанию берётся из package.json (единственный источник),
  * BUILD_VERSION позволяет переопределить при упаковке без правки файла. */
-const BUILD_VERSION = process.env.BUILD_VERSION
+const BUILD_VERSION = process.env.BUILD_VERSION || '2.31.8'
   || (() => { try { return require('./package.json').version; } catch (_e) { return 'unknown'; } })();
 
 /* Один экземпляр на процесс: модель (если включена) загружается лениво один раз
@@ -910,10 +910,17 @@ ensureColumn('worker_presence', 'ollama_online', 'ollama_online INTEGER');
  * сообщает; '' — сообщает, что облака нет. Это разные ответы на вопрос
  * «почему fallback», поэтому и хранятся раздельно. */
 ensureColumn('worker_presence', 'cloud_backend', 'cloud_backend TEXT');
+ensureColumn('worker_presence', 'max_concurrent', 'max_concurrent INTEGER');
 
 /* NULL и `[]` обязаны остаться разными снаружи: NULL — воркер не присылал
  * список, `[]` — прислал пустой. Битый JSON в базе читается как NULL:
  * повреждённое значение не должно выдавать себя за «моделей нет». */
+
+/* max_concurrent: число моделей, которые воркер может загрузить параллельно
+ * (предел OLLAMA_MAX_LOADED_MODELS). NULL — воркер не сообщает о лимите,
+ * 0 — лимит не установлен (отключено), N > 0 — лимит установлен.
+ * Без этого поля поведение выборки воркера под задачу не определено: PWA
+ * не сможет понять, включён ли лимит параллельной загрузки. */
 function parseInstalledModels(raw) {
   if (typeof raw !== 'string') return null;
   try {
@@ -3655,7 +3662,7 @@ app.get('/download/worker.js', (_req, res) => {
   res.sendFile(file);
 });
 
-/* Скрипты шага выбора модели (2.31.7).
+/* Скрипты шага выбора модели (2.31.8).
  *
  * Почему отдельными файлами, а не куском .bat: установщик обязан
  * определить RAM/GPU/VRAM, спросить человека и записать `worker.json`.
@@ -3806,7 +3813,7 @@ function renderInstaller(templateName, addr) {
   return text;
 }
 
-/* Каталог моделей для установщика (2.31.7).
+/* Каталог моделей для установщика (2.31.8).
  *
  * Объявлен ДО `/install/:file`: Express матчит по порядку, и иначе запрос
  * `/install/catalog` попал бы в `:file` и получил 404 «unknown installer».
@@ -5361,7 +5368,7 @@ app.get('/devices/:owner', (req, res) => {
 
   const now = Date.now();
   const devices = rows.map((r) => {
-    const p = get('SELECT model, lastSeenAt, polls FROM worker_presence WHERE lower(workerAddress) = ?',
+    const p = get('SELECT model, lastSeenAt, polls, installed_models, ollama_online, cloud_backend FROM worker_presence WHERE lower(workerAddress) = ?',
       [String(r.deviceAddress).toLowerCase()]);
     const ageMs = p ? Math.max(0, now - Number(p.lastSeenAt)) : null;
     return {
@@ -5373,6 +5380,13 @@ app.get('/devices/:owner', (req, res) => {
       lastSeenAgoMs: ageMs,
       model: p ? p.model : null,
       polls: p ? Number(p.polls) : 0,
+      /* Модели этого ПК (2.31.8). null — воркер не присылал список (старая
+       * версия); [] — прислал пустой. Без этих двух полей экран «Мои узлы»
+       * не мог бы отличить «нет моделей» от «версия не умеет». */
+      installedModels: p ? parseInstalledModels(p.installed_models) : null,
+      ollamaOnline: p && p.ollama_online !== null && p.ollama_online !== undefined
+        ? Boolean(p.ollama_online) : null,
+      cloudBackend: p && typeof p.cloud_backend === 'string' ? p.cloud_backend : null,
     };
   });
 
@@ -10353,6 +10367,11 @@ app.get('/worker/status', async (_req, res) => {
        * (нет) | null (старая версия). Без него «почему не worker» на машине
        * с облачным ключом и без Ollama читалось бы как «модели нет». */
       cloudBackend: typeof w.cloud_backend === 'string' ? w.cloud_backend : null,
+      /* Лимит параллельно загруженных моделей (OLLAMA_MAX_LOADED_MODELS).
+       * null — воркер про лимит не сообщает (старая версия).
+       * 0 — лимит выключен (OLLAMA_MAX_LOADED_MODELS не задан или 0).
+       * N > 0 — лимит установлен N моделями. */
+      maxConcurrent: w.max_concurrent !== null ? Number(w.max_concurrent) : null,
     })),
   });
 });
